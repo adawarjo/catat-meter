@@ -333,7 +333,388 @@ private function invoice():void {
  }
  $this->layout('Invoice '.$invoiceNo,function()use($doc,$invoiceNo){echo '<div class="page-heading"><div><h1>Invoice Pembayaran</h1><p>'.Security::e($invoiceNo).'</p></div><a class="btn btn-outline-secondary" href="?page=payments">Kembali ke Pembayaran</a></div><div class="panel report">'.$doc.'<div class="mt-3"><button class="btn btn-primary" onclick="window.print()">Print</button> <a class="btn btn-outline-primary" href="?page=invoice&id='.(int)($_GET['id']??0).'&pdf=1">Download PDF</a></div></div>';});
 }
-private function tariffs():void {$db=DB::p();if($_SERVER['REQUEST_METHOD']==='POST'){Security::requireAdmin();$db->prepare('INSERT INTO tariff_settings(effective_from,rate,factor_percent,contribution_percent,note,created_by) VALUES(?,?,?,?,?,?)')->execute([$_POST['effective_from'],(float)$_POST['rate'],(float)$_POST['factor_percent'],(float)$_POST['contribution_percent'],trim($_POST['note']??''),(int)Security::user()['id']]);header('Location: ?page=tariffs');return;}$rows=$db->query('SELECT * FROM tariff_settings ORDER BY effective_from DESC')->fetchAll();$this->layout('Tarif',function()use($rows){echo '<h1>Pengaturan Tarif</h1><form method="post">'.$this->token().'<input type="date" name="effective_from" required><input type="number" step=".01" name="rate" value="3900" required><input type="number" step=".01" name="factor_percent" value="80" required><input type="number" step=".01" name="contribution_percent" value="15" required><input name="note"><button class="btn btn-primary">Simpan tarif</button></form>';echo $this->table(['Berlaku','Tarif TDA','Faktor','Kontribusi','Keterangan'],array_map(fn($r)=>[$r['effective_from'],$r['rate'],$r['factor_percent'].'%',$r['contribution_percent'].'%',$r['note']],$rows));});}private function users():void {$db=DB::p();if($_SERVER['REQUEST_METHOD']==='POST'){Security::requireAdmin();$role=$_POST['role'];if(!in_array($role,['administrator','petugas'],true))throw new \RuntimeException('Role tidak valid');$db->prepare('INSERT INTO users(username,password_hash,full_name,role,active) VALUES(?,?,?,?,1)')->execute([trim($_POST['username']),password_hash($_POST['password'],PASSWORD_DEFAULT),trim($_POST['full_name']),$role]);header('Location: ?page=users');return;}$rows=$db->query('SELECT username,full_name,role,active FROM users ORDER BY full_name')->fetchAll();$this->layout('Pengguna',function()use($rows){echo '<h1>Manajemen Pengguna</h1><form method="post">'.$this->token().'<input name="full_name" placeholder="Nama" required><input name="username" placeholder="Username" required><input type="password" name="password" minlength="12" required><select name="role"><option>petugas</option><option>administrator</option></select><button class="btn btn-primary">Tambah pengguna</button></form>';echo $this->table(['Nama','Username','Role','Aktif'],array_map(fn($u)=>[$u['full_name'],$u['username'],$u['role'],$u['active']?'Ya':'Tidak'],$rows));});}private function reports():void {$year=(int)($_GET['year']??date('Y'));$sem=(int)($_GET['semester']??1);$rows=$this->billRows($year,$sem);$html='<h1>Rekap Tagihan Semester '.$sem.' '.$year.'</h1><p>PENCATAT METER AIR · Dicetak '.date('d-m-Y H:i').'</p><table border="1" cellspacing="0" cellpadding="5"><tr><th>Kode</th><th>Meter</th><th>Total m3</th><th>Tarif TDA</th><th>Tagihan</th></tr>';foreach($rows as $r)$html.='<tr><td>'.Security::e($r['code']).'</td><td>'.Security::e($r['name']).'</td><td>'.$r['usage'].'</td><td>'.$r['rate'].'</td><td>'.$r['bill'].'</td></tr>';$html.='</table><p>Petugas: '.Security::e(Security::user()['full_name']).'</p><p>Tanda tangan: __________________</p>';if(isset($_GET['pdf'])){$autoload=__DIR__.'/../../vendor/autoload.php';if(!is_file($autoload))throw new \RuntimeException('Jalankan composer install untuk mengaktifkan Dompdf');require_once $autoload;$pdf=new \Dompdf\Dompdf();$pdf->loadHtml($html);$pdf->setPaper('A4','landscape');$pdf->render();$pdf->stream('rekap-semester.pdf');return;}$this->layout('Laporan',function()use($html){echo '<div class="panel report">'.$html.'<button class="btn btn-primary" onclick="window.print()">Print</button> <a class="btn btn-outline-primary" href="'.Security::e($_SERVER['REQUEST_URI']).'&pdf=1">Download PDF</a></div>';});}private function sync():void {header('Content-Type: application/json');$token=(string)($_SERVER['HTTP_X_CSRF_TOKEN']??'');if(!hash_equals(Security::csrf(),$token)){http_response_code(419);echo json_encode(['ok'=>false,'error'=>'Token tidak valid']);return;}$item=json_decode(file_get_contents('php://input'),true);if(!is_array($item)){http_response_code(400);echo json_encode(['ok'=>false,'error'=>'Payload tidak valid']);return;}try{$uuid=(string)($item['client_uuid']??'');$q=DB::p()->prepare('SELECT id FROM meter_readings WHERE client_uuid=?');$q->execute([$uuid]);$id=$q->fetchColumn();if(!$id)$id=$this->saveReading($item);echo json_encode(['ok'=>true,'client_uuid'=>$uuid,'id'=>(int)$id]);}catch(\Throwable $e){http_response_code(422);echo json_encode(['ok'=>false,'error'=>$e->getMessage()]);}}
+private function tariffs():void {
+ $db=DB::p();
+ if($_SERVER['REQUEST_METHOD']==='POST'){
+  Security::requireAdmin();
+  $action=(string)($_POST['action']??'create');
+  $id=(int)($_POST['id']??0);
+  if($action==='delete'){
+   if($id<1)throw new \RuntimeException('Tarif tidak ditemukan.');
+   $q=$db->prepare('SELECT * FROM tariff_settings WHERE id=?');$q->execute([$id]);$old=$q->fetch();
+   if(!$old)throw new \RuntimeException('Tarif tidak ditemukan.');
+   $db->prepare('DELETE FROM tariff_settings WHERE id=?')->execute([$id]);
+   $db->prepare('INSERT INTO activity_logs(user_id,action,entity,entity_id,details) VALUES(?,?,?,?,?)')->execute([(int)Security::user()['id'],'tariff.delete','tariff_settings',$id,json_encode($old,JSON_UNESCAPED_UNICODE)]);
+   header('Location: ?page=tariffs&deleted=1');return;
+  }
+  $effective=trim((string)($_POST['effective_from']??''));
+  $dt=$effective===''?false:\DateTimeImmutable::createFromFormat('!Y-m-d',$effective);
+  if(!$dt||$dt->format('Y-m-d')!==$effective)throw new \RuntimeException('Tanggal berlaku tidak valid.');
+  $rate=(float)($_POST['rate']??0);$factor=(float)($_POST['factor_percent']??0);$contribution=(float)($_POST['contribution_percent']??0);
+  if($rate<=0||$factor<=0||$factor>100||$contribution<=0||$contribution>100)throw new \RuntimeException('Tarif TDA harus lebih dari 0; faktor dan kontribusi harus antara 0 dan 100.');
+  $note=trim((string)($_POST['note']??''));
+  $basis=trim((string)($_POST['regulation_basis']??''));
+  $q=$db->prepare('SELECT COUNT(*) FROM tariff_settings WHERE effective_from=? AND id<>?');$q->execute([$effective,$id]);
+  if((int)$q->fetchColumn()>0)throw new \RuntimeException('Tarif dengan tanggal berlaku tersebut sudah ada.');
+  if($action==='update'){
+   if($id<1)throw new \RuntimeException('Tarif tidak ditemukan.');
+   $q=$db->prepare('SELECT * FROM tariff_settings WHERE id=?');$q->execute([$id]);$old=$q->fetch();
+   if(!$old)throw new \RuntimeException('Tarif tidak ditemukan.');
+   $db->prepare('UPDATE tariff_settings SET effective_from=?,rate=?,factor_percent=?,contribution_percent=?,note=?,regulation_basis=? WHERE id=?')->execute([$effective,$rate,$factor,$contribution,$note,$basis,$id]);
+   $after=['effective_from'=>$effective,'rate'=>$rate,'factor_percent'=>$factor,'contribution_percent'=>$contribution,'note'=>$note,'regulation_basis'=>$basis];
+   $db->prepare('INSERT INTO activity_logs(user_id,action,entity,entity_id,details) VALUES(?,?,?,?,?)')->execute([(int)Security::user()['id'],'tariff.update','tariff_settings',$id,json_encode(['before'=>$old,'after'=>$after],JSON_UNESCAPED_UNICODE)]);
+   header('Location: ?page=tariffs&saved=1');return;
+  }
+  $db->prepare('INSERT INTO tariff_settings(effective_from,rate,factor_percent,contribution_percent,note,regulation_basis,created_by) VALUES(?,?,?,?,?,?,?)')->execute([$effective,$rate,$factor,$contribution,$note,$basis,(int)Security::user()['id']]);
+  $newId=(int)$db->lastInsertId();
+  $db->prepare('INSERT INTO activity_logs(user_id,action,entity,entity_id,details) VALUES(?,?,?,?,?)')->execute([(int)Security::user()['id'],'tariff.create','tariff_settings',$newId,json_encode(['effective_from'=>$effective,'rate'=>$rate,'factor_percent'=>$factor,'contribution_percent'=>$contribution,'note'=>$note,'regulation_basis'=>$basis],JSON_UNESCAPED_UNICODE)]);
+  header('Location: ?page=tariffs&saved=1');return;
+ }
+ $rows=$db->query('SELECT * FROM tariff_settings ORDER BY effective_from DESC')->fetchAll();
+ $tariffData=[];
+ foreach($rows as $r)$tariffData[(int)$r['id']]=['id'=>(int)$r['id'],'effective_from'=>$r['effective_from'],'rate'=>$r['rate'],'factor_percent'=>$r['factor_percent'],'contribution_percent'=>$r['contribution_percent'],'note'=>(string)$r['note'],'regulation_basis'=>(string)($r['regulation_basis']??'')];
+ $isAdmin=(Security::user()['role']??'')==='administrator';
+ $this->layout('Tarif',function()use($rows,$tariffData,$isAdmin){
+  echo '<div class="page-heading"><div><h1>Pengaturan Tarif</h1><p>Tarif TDA, faktor, kontribusi, dan dasar peraturan yang berlaku per tanggal.</p></div>'.($isAdmin?'<button type="button" class="btn btn-primary" id="openTariffModal"><i class="bi bi-plus-lg"></i> Tambah Tarif</button>':'').'</div>';
+  if(isset($_GET['saved']))echo '<div class="alert alert-success">Tarif berhasil disimpan.</div>';
+  if(isset($_GET['deleted']))echo '<div class="alert alert-success">Tarif berhasil dihapus.</div>';
+  $tableRows=[];
+  foreach($rows as $r){
+   $actions=$isAdmin?'<a href="#" class="btn btn-sm btn-outline-primary me-1 btn-edit-tariff" data-id="'.(int)$r['id'].'"><i class="bi bi-pencil"></i> Edit</a><a href="#" class="btn btn-sm btn-outline-danger btn-delete-tariff" data-id="'.(int)$r['id'].'"><i class="bi bi-trash"></i> Hapus</a>':'—';
+   $tableRows[]=[$r['effective_from'],'Rp '.number_format((float)$r['rate'],0,',','.'),$r['factor_percent'].'%',$r['contribution_percent'].'%',$r['regulation_basis']?:'—',$r['note'],$actions];
+  }
+  echo '<div class="panel">'.$this->table(['Berlaku','Tarif TDA','Faktor','Kontribusi','Dasar Peraturan','Keterangan','Aksi'],$tableRows).'</div>';
+  echo '<template id="tariffFormTpl"><form id="tariffForm" class="text-start"><div class="mb-3"><label class="form-label">Tanggal berlaku</label><input class="form-control" type="date" name="effective_from" required></div><div class="row g-3"><div class="col-md-4"><label class="form-label">Tarif TDA (Rp)</label><input class="form-control" type="number" step="0.01" min="1" name="rate" value="3900" required></div><div class="col-md-4"><label class="form-label">Faktor (%)</label><input class="form-control" type="number" step="0.01" min="0.01" max="100" name="factor_percent" value="80" required></div><div class="col-md-4"><label class="form-label">Kontribusi (%)</label><input class="form-control" type="number" step="0.01" min="0.01" max="100" name="contribution_percent" value="15" required></div></div><div class="mt-3"><label class="form-label">Dasar Peraturan</label><input class="form-control" name="regulation_basis" maxlength="500" placeholder="Contoh: Peraturan Bupati No. ... Tahun ..."></div><div class="mt-3"><label class="form-label">Keterangan</label><input class="form-control" name="note" maxlength="255"></div></form></template>';
+  echo '<script>window.tariffData='.json_encode($tariffData,JSON_UNESCAPED_UNICODE|JSON_HEX_TAG|JSON_HEX_APOS|JSON_HEX_AMP|JSON_HEX_QUOT).';</script>';
+  echo <<<'JS'
+<script>
+(function () {
+  const openBtn = document.getElementById('openTariffModal');
+  if (!openBtn) return;
+  const csrf = document.querySelector('meta[name="csrf-token"]').content;
+  const tariffs = window.tariffData || {};
+  const formHtml = document.getElementById('tariffFormTpl').innerHTML;
+  const now = new Date();
+  const today = now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0') + '-' + String(now.getDate()).padStart(2, '0');
+  function submitPost(fields) {
+    const form = document.createElement('form');
+    form.method = 'post';
+    form.action = '?page=tariffs';
+    form.style.display = 'none';
+    Object.keys(fields).forEach(function (key) {
+      const input = document.createElement('input');
+      input.type = 'hidden';
+      input.name = key;
+      input.value = fields[key];
+      form.appendChild(input);
+    });
+    document.body.appendChild(form);
+    form.submit();
+  }
+  function openModal(tariff) {
+    const editing = !!tariff;
+    Swal.fire({
+      title: editing ? 'Edit Tarif' : 'Tambah Tarif',
+      html: formHtml,
+      width: 560,
+      showCancelButton: true,
+      confirmButtonText: editing ? 'Simpan Perubahan' : 'Simpan Tarif',
+      cancelButtonText: 'Batal',
+      confirmButtonColor: '#1455c0',
+      focusConfirm: false,
+      didOpen: function () {
+        const form = document.getElementById('tariffForm');
+        form.elements.effective_from.value = editing ? tariff.effective_from : today;
+        if (editing) {
+          form.elements.rate.value = tariff.rate;
+          form.elements.factor_percent.value = tariff.factor_percent;
+          form.elements.contribution_percent.value = tariff.contribution_percent;
+          form.elements.regulation_basis.value = tariff.regulation_basis || '';
+          form.elements.note.value = tariff.note || '';
+        }
+      },
+      preConfirm: function () {
+        const form = document.getElementById('tariffForm');
+        if (!form.reportValidity()) return false;
+        const data = Object.fromEntries(new FormData(form).entries());
+        if (Number(data.rate) <= 0 || Number(data.factor_percent) <= 0 || Number(data.factor_percent) > 100 || Number(data.contribution_percent) <= 0 || Number(data.contribution_percent) > 100) {
+          Swal.showValidationMessage('Tarif TDA harus lebih dari 0; faktor dan kontribusi antara 0 dan 100.');
+          return false;
+        }
+        return data;
+      }
+    }).then(function (result) {
+      if (!result.isConfirmed || !result.value) return;
+      submitPost(Object.assign({}, result.value, {
+        _csrf: csrf,
+        action: editing ? 'update' : 'create',
+        id: editing ? tariff.id : 0
+      }));
+    });
+  }
+  document.getElementById('openTariffModal').addEventListener('click', function () { openModal(null); });
+  document.querySelectorAll('.btn-edit-tariff').forEach(function (btn) {
+    btn.addEventListener('click', function (e) {
+      e.preventDefault();
+      const t = tariffs[btn.getAttribute('data-id')];
+      if (t) openModal(t);
+    });
+  });
+  document.querySelectorAll('.btn-delete-tariff').forEach(function (btn) {
+    btn.addEventListener('click', function (e) {
+      e.preventDefault();
+      const t = tariffs[btn.getAttribute('data-id')];
+      if (!t) return;
+      Swal.fire({
+        title: 'Hapus Tarif?',
+        html: 'Tarif berlaku <strong>' + t.effective_from + '</strong> (Rp ' + Number(t.rate).toLocaleString('id-ID') + ') akan dihapus permanen.',
+        icon: 'warning',
+        showCancelButton: true,
+        confirmButtonText: 'Ya, Hapus',
+        cancelButtonText: 'Batal',
+        confirmButtonColor: '#dc3545',
+        reverseButtons: true
+      }).then(function (result) {
+        if (result.isConfirmed) submitPost({ _csrf: csrf, action: 'delete', id: t.id });
+      });
+    });
+  });
+})();
+</script>
+JS;
+ });
+}
+private function users():void {
+ $db=DB::p();
+ $actorId=(int)Security::user()['id'];
+ if($_SERVER['REQUEST_METHOD']==='POST'){
+  Security::requireAdmin();
+  $action=(string)($_POST['action']??'create');
+  $id=(int)($_POST['id']??0);
+  if($action==='delete'){
+   if($id<1)throw new \RuntimeException('Pengguna tidak ditemukan.');
+   $q=$db->prepare('SELECT * FROM users WHERE id=?');$q->execute([$id]);$old=$q->fetch();
+   if(!$old)throw new \RuntimeException('Pengguna tidak ditemukan.');
+   if($id===$actorId)throw new \RuntimeException('Anda tidak dapat menghapus akun sendiri.');
+   if($old['role']==='administrator'&&(int)$old['active']===1){
+    $q=$db->prepare("SELECT COUNT(*) FROM users WHERE role='administrator' AND active=1 AND id<>?");$q->execute([$id]);
+    if((int)$q->fetchColumn()===0)throw new \RuntimeException('Minimal harus ada satu administrator aktif.');
+   }
+   try{$db->prepare('DELETE FROM users WHERE id=?')->execute([$id]);}
+   catch(\PDOException $e){
+    if($e->getCode()==='23000')throw new \RuntimeException('Pengguna tidak dapat dihapus karena memiliki riwayat pencatatan atau transaksi. Nonaktifkan akun melalui tombol Edit.');
+    throw $e;
+   }
+   $db->prepare('INSERT INTO activity_logs(user_id,action,entity,entity_id,details) VALUES(?,?,?,?,?)')->execute([$actorId,'user.delete','users',$id,json_encode(['username'=>$old['username'],'full_name'=>$old['full_name'],'role'=>$old['role']],JSON_UNESCAPED_UNICODE)]);
+   header('Location: ?page=users&deleted=1');return;
+  }
+  $fullName=trim((string)($_POST['full_name']??''));$username=trim((string)($_POST['username']??''));$password=(string)($_POST['password']??'');$role=(string)($_POST['role']??'');$active=((string)($_POST['active']??'1'))==='1'?1:0;
+  if($fullName===''||$username==='')throw new \RuntimeException('Nama lengkap dan username wajib diisi.');
+  if(!in_array($role,['administrator','petugas'],true))throw new \RuntimeException('Role tidak valid.');
+  if($action==='update'){
+   if($id<1)throw new \RuntimeException('Pengguna tidak ditemukan.');
+   $q=$db->prepare('SELECT * FROM users WHERE id=?');$q->execute([$id]);$old=$q->fetch();
+   if(!$old)throw new \RuntimeException('Pengguna tidak ditemukan.');
+   if($id===$actorId&&($role!=='administrator'||$active!==1))throw new \RuntimeException('Anda tidak dapat menonaktifkan atau mengubah role akun sendiri.');
+   if($old['role']==='administrator'&&(int)$old['active']===1&&($role!=='administrator'||$active!==1)){
+    $q=$db->prepare("SELECT COUNT(*) FROM users WHERE role='administrator' AND active=1 AND id<>?");$q->execute([$id]);
+    if((int)$q->fetchColumn()===0)throw new \RuntimeException('Minimal harus ada satu administrator aktif.');
+   }
+   if($password!==''&&strlen($password)<12)throw new \RuntimeException('Password minimal 12 karakter.');
+   $q=$db->prepare('SELECT COUNT(*) FROM users WHERE username=? AND id<>?');$q->execute([$username,$id]);
+   if((int)$q->fetchColumn()>0)throw new \RuntimeException('Username sudah digunakan.');
+   if($password!==''){
+    $db->prepare('UPDATE users SET username=?,password_hash=?,full_name=?,role=?,active=? WHERE id=?')->execute([$username,password_hash($password,PASSWORD_DEFAULT),$fullName,$role,$active,$id]);
+   }else{
+    $db->prepare('UPDATE users SET username=?,full_name=?,role=?,active=? WHERE id=?')->execute([$username,$fullName,$role,$active,$id]);
+   }
+   $after=['username'=>$username,'full_name'=>$fullName,'role'=>$role,'active'=>$active];
+   $before=['username'=>$old['username'],'full_name'=>$old['full_name'],'role'=>$old['role'],'active'=>(int)$old['active']];
+   $db->prepare('INSERT INTO activity_logs(user_id,action,entity,entity_id,details) VALUES(?,?,?,?,?)')->execute([$actorId,'user.update','users',$id,json_encode(['before'=>$before,'after'=>$after,'password_changed'=>$password!==''],JSON_UNESCAPED_UNICODE)]);
+   header('Location: ?page=users&updated=1');return;
+  }
+  if(strlen($password)<12)throw new \RuntimeException('Password minimal 12 karakter.');
+  $q=$db->prepare('SELECT COUNT(*) FROM users WHERE username=?');$q->execute([$username]);
+  if((int)$q->fetchColumn()>0)throw new \RuntimeException('Username sudah digunakan.');
+  $db->prepare('INSERT INTO users(username,password_hash,full_name,role,active) VALUES(?,?,?,?,?)')->execute([$username,password_hash($password,PASSWORD_DEFAULT),$fullName,$role,$active]);
+  $newId=(int)$db->lastInsertId();
+  $db->prepare('INSERT INTO activity_logs(user_id,action,entity,entity_id,details) VALUES(?,?,?,?,?)')->execute([$actorId,'user.create','users',$newId,json_encode(['username'=>$username,'full_name'=>$fullName,'role'=>$role,'active'=>$active],JSON_UNESCAPED_UNICODE)]);
+  header('Location: ?page=users&saved=1');return;
+ }
+ $rows=$db->query('SELECT id,username,full_name,role,active,created_at FROM users ORDER BY full_name')->fetchAll();
+ $userData=[];
+ foreach($rows as $u)$userData[(int)$u['id']]=['id'=>(int)$u['id'],'username'=>$u['username'],'full_name'=>$u['full_name'],'role'=>$u['role'],'active'=>(int)$u['active']];
+ $this->layout('Pengguna',function()use($rows,$userData,$actorId){
+  echo '<div class="page-heading"><div><h1>Manajemen Pengguna</h1><p>Kelola akun administrator dan petugas.</p></div><button type="button" class="btn btn-primary" id="openUserModal"><i class="bi bi-person-plus"></i> Tambah Pengguna</button></div>';
+  if(isset($_GET['saved']))echo '<div class="alert alert-success">Pengguna berhasil ditambahkan.</div>';
+  if(isset($_GET['updated']))echo '<div class="alert alert-success">Data pengguna berhasil diperbarui.</div>';
+  if(isset($_GET['deleted']))echo '<div class="alert alert-success">Pengguna berhasil dihapus.</div>';
+  $tableRows=[];
+  foreach($rows as $u){
+   $actions='<a href="#" class="btn btn-sm btn-outline-primary me-1 btn-edit-user" data-id="'.(int)$u['id'].'"><i class="bi bi-pencil"></i> Edit</a>';
+   if((int)$u['id']!==$actorId)$actions.='<a href="#" class="btn btn-sm btn-outline-danger btn-delete-user" data-id="'.(int)$u['id'].'"><i class="bi bi-trash"></i> Hapus</a>';
+   $tableRows[]=[$u['full_name'],$u['username'],$u['role'],$u['active']?'Aktif':'Nonaktif',$actions];
+  }
+  echo '<div class="panel">'.$this->table(['Nama','Username','Role','Status','Aksi'],$tableRows).'</div>';
+  echo '<template id="userFormTpl"><form id="userForm" class="text-start"><div class="mb-3"><label class="form-label">Nama lengkap</label><input class="form-control" name="full_name" maxlength="120" required></div><div class="mb-3"><label class="form-label">Username</label><input class="form-control" name="username" maxlength="60" autocomplete="off" required></div><div class="mb-3"><label class="form-label" id="userPasswordLabel">Password (minimal 12 karakter)</label><input class="form-control" type="password" name="password" minlength="12" autocomplete="new-password" required></div><div class="row g-3"><div class="col-md-6"><label class="form-label">Role</label><select class="form-select" name="role" required><option value="petugas">Petugas</option><option value="administrator">Administrator</option></select></div><div class="col-md-6"><label class="form-label">Status</label><select class="form-select" name="active" required><option value="1">Aktif</option><option value="0">Nonaktif</option></select></div></div></form></template>';
+  echo '<script>window.userData='.json_encode($userData,JSON_UNESCAPED_UNICODE|JSON_HEX_TAG|JSON_HEX_APOS|JSON_HEX_AMP|JSON_HEX_QUOT).';</script>';
+  echo <<<'JS'
+<script>
+(function () {
+  const openBtn = document.getElementById('openUserModal');
+  if (!openBtn) return;
+  const csrf = document.querySelector('meta[name="csrf-token"]').content;
+  const users = window.userData || {};
+  const formHtml = document.getElementById('userFormTpl').innerHTML;
+  function submitPost(fields) {
+    const form = document.createElement('form');
+    form.method = 'post';
+    form.action = '?page=users';
+    form.style.display = 'none';
+    Object.keys(fields).forEach(function (key) {
+      const input = document.createElement('input');
+      input.type = 'hidden';
+      input.name = key;
+      input.value = fields[key];
+      form.appendChild(input);
+    });
+    document.body.appendChild(form);
+    form.submit();
+  }
+  function openUserModal(user) {
+    const editing = !!user;
+    Swal.fire({
+      title: editing ? 'Edit Pengguna' : 'Tambah Pengguna',
+      html: formHtml,
+      width: 520,
+      showCancelButton: true,
+      confirmButtonText: editing ? 'Simpan Perubahan' : 'Simpan Pengguna',
+      cancelButtonText: 'Batal',
+      confirmButtonColor: '#1455c0',
+      focusConfirm: false,
+      didOpen: function () {
+        const form = document.getElementById('userForm');
+        const pwd = form.elements.password;
+        const label = document.getElementById('userPasswordLabel');
+        if (editing) {
+          form.elements.full_name.value = user.full_name || '';
+          form.elements.username.value = user.username || '';
+          form.elements.role.value = user.role || 'petugas';
+          form.elements.active.value = String(user.active === 1 ? '1' : '0');
+          pwd.required = false;
+          if (label) label.textContent = 'Password baru (kosongkan jika tidak diubah, minimal 12 karakter)';
+        } else {
+          pwd.required = true;
+          if (label) label.textContent = 'Password (minimal 12 karakter)';
+        }
+      },
+      preConfirm: function () {
+        const form = document.getElementById('userForm');
+        if (!form.reportValidity()) return false;
+        const data = Object.fromEntries(new FormData(form).entries());
+        if (data.full_name.trim() === '' || data.username.trim() === '') {
+          Swal.showValidationMessage('Nama lengkap dan username wajib diisi.');
+          return false;
+        }
+        if (!editing && data.password.length < 12) {
+          Swal.showValidationMessage('Password minimal 12 karakter.');
+          return false;
+        }
+        if (editing && data.password.length > 0 && data.password.length < 12) {
+          Swal.showValidationMessage('Password baru minimal 12 karakter.');
+          return false;
+        }
+        return data;
+      }
+    }).then(function (result) {
+      if (!result.isConfirmed || !result.value) return;
+      submitPost(Object.assign({}, result.value, {
+        _csrf: csrf,
+        action: editing ? 'update' : 'create',
+        id: editing ? user.id : 0
+      }));
+    });
+  }
+  openBtn.addEventListener('click', function () { openUserModal(null); });
+  document.querySelectorAll('.btn-edit-user').forEach(function (btn) {
+    btn.addEventListener('click', function (e) {
+      e.preventDefault();
+      const u = users[btn.getAttribute('data-id')];
+      if (u) openUserModal(u);
+    });
+  });
+  document.querySelectorAll('.btn-delete-user').forEach(function (btn) {
+    btn.addEventListener('click', function (e) {
+      e.preventDefault();
+      const u = users[btn.getAttribute('data-id')];
+      if (!u) return;
+      Swal.fire({
+        title: 'Hapus Pengguna?',
+        html: 'Akun <strong>' + u.username + '</strong> (' + u.full_name + ') akan dihapus permanen. Jika akun memiliki riwayat pencatatan/transaksi, nonaktifkan melalui Edit.',
+        icon: 'warning',
+        showCancelButton: true,
+        confirmButtonText: 'Ya, Hapus',
+        cancelButtonText: 'Batal',
+        confirmButtonColor: '#dc3545',
+        reverseButtons: true
+      }).then(function (result) {
+        if (result.isConfirmed) submitPost({ _csrf: csrf, action: 'delete', id: u.id });
+      });
+    });
+  });
+})();
+</script>
+JS;
+ });
+}
+private function reports():void {
+ $year=(int)($_GET['year']??date('Y'));$sem=(int)($_GET['semester']??(date('n')<=6?1:2));
+ if($year<2000||$year>2200)$year=(int)date('Y');
+ if(!in_array($sem,[1,2],true))$sem=1;
+ $db=DB::p();$months=$this->periods($year,$sem);$rows=$this->billRows($year,$sem);
+ $q=$db->prepare('SELECT * FROM semester_collective_bills WHERE year=? AND semester=?');$q->execute([$year,$sem]);$collective=$q->fetch()?:null;
+ $finalized=$collective&&$collective['status']==='finalized';
+ $paid=$this->paidAmount($db,$year,$sem);
+ $totalUsage=0.0;$totalBill=0.0;$meterRows=[];
+ foreach($rows as $r){
+  if(!(str_starts_with((string)$r['code'],'WM')||str_starts_with((string)$r['code'],'FM')))continue;
+  $totalUsage+=(float)$r['usage'];$totalBill+=(float)$r['bill'];$meterRows[]=$r;
+ }
+ $due=$finalized?(float)$collective['bill_amount']:$totalBill;
+ $remaining=max(0,$due-$paid);
+ $statusLabel=$finalized?'Final':'Draft (belum difinalisasi)';
+ $printed=date('d-m-Y H:i');
+ $monthNames=[];foreach($months as $p)$monthNames[]=$this->month((int)substr($p,5));
+ $doc='<div class="report-head"><h1>REKAP TAGIHAN GABUNGAN SEMESTER '.$sem.' TAHUN '.$year.'</h1><p><strong>PENCATAT METER AIR</strong> · Watermeter (WM) &amp; Flowmeter (FM)</p><p>Status tagihan: <strong>'.Security::e($statusLabel).'</strong> · Dicetak: '.Security::e($printed).'</p></div>';
+ $doc.='<table class="report-table"><thead><tr><th>No</th><th>Kode</th><th>Meter</th><th>Ukuran</th>';
+ foreach($monthNames as $mn)$doc.='<th>'.Security::e($mn).'</th>';
+ $doc.='<th class="num">Total m³</th></tr></thead><tbody>';
+ $no=0;
+ foreach($meterRows as $r){
+  $no++;$doc.='<tr><td>'.$no.'</td><td>'.Security::e($r['code']).'</td><td>'.Security::e($r['name']).'</td><td>'.Security::e($r['size_inch']).'"</td>';
+  foreach($months as $p)$doc.='<td class="num">'.number_format((float)($r['months'][$p]??0),2,',','.').'</td>';
+  $doc.='<td class="num">'.number_format((float)$r['usage'],2,',','.').'</td></tr>';
+ }
+ if(!$meterRows)$doc.='<tr><td colspan="'.(5+count($months)).'">Belum ada data meter.</td></tr>';
+ $doc.='</tbody><tfoot><tr><th colspan="'.(4+count($months)).'">TOTAL PEMAKAIAN</th><th class="num">'.number_format($totalUsage,2,',','.').' m³</th></tr></tfoot></table>';
+ $doc.='<table class="report-summary"><tr><th>Total tagihan gabungan semester</th><td class="num">Rp '.number_format($due,0,',','.').'</td></tr><tr><th>Sudah dibayar</th><td class="num">Rp '.number_format($paid,0,',','.').'</td></tr><tr><th>Sisa tagihan</th><td class="num">Rp '.number_format($remaining,0,',','.').'</td></tr></table>';
+ $doc.='<div class="report-sign"><p>Petugas: '.Security::e(Security::user()['full_name']).'</p><p>Tanda tangan: __________________</p></div>';
+ if(isset($_GET['pdf'])){
+  $autoload=__DIR__.'/../../vendor/autoload.php';
+  if(!is_file($autoload))throw new \RuntimeException('Jalankan composer install untuk mengaktifkan Dompdf');
+  require_once $autoload;
+  $pdfHtml='<!doctype html><html lang="id"><head><meta charset="utf-8"><style>body{font-family:DejaVu Sans,sans-serif;font-size:11px;color:#111}h1{font-size:16px;margin:0 0 4px}.report-head p{margin:2px 0 10px}table{width:100%;border-collapse:collapse;margin-bottom:14px}th,td{border:1px solid #555;padding:5px 6px;vertical-align:top}th{background:#eef2f7;text-align:left;font-size:10px}td.num,th.num{text-align:right}.report-summary th{width:60%}.report-sign{margin-top:30px}</style></head><body>'.$doc.'</body></html>';
+  $pdf=new \Dompdf\Dompdf();$pdf->loadHtml($pdfHtml);$pdf->setPaper('A4','landscape');$pdf->render();$pdf->stream('rekap-tagihan-semester-'.$sem.'-'.$year.'.pdf');return;
+ }
+ $pdfUrl='?'.http_build_query(['page'=>'reports','year'=>$year,'semester'=>$sem,'pdf'=>1]);
+ $this->layout('Laporan',function()use($year,$sem,$doc,$pdfUrl,$finalized,$paid,$due,$remaining,$totalUsage,$totalBill){
+  echo '<div class="page-heading"><div><h1>Laporan</h1><p>Rekap tagihan gabungan Watermeter dan Flowmeter per semester.</p></div></div>';
+  echo '<div class="panel mb-3"><form class="row g-2" method="get"><input type="hidden" name="page" value="reports"><div class="col-auto"><label>Tahun</label><input class="form-control" type="number" name="year" min="2000" max="2200" value="'.$year.'" required></div><div class="col-auto"><label>Semester</label><select class="form-select" name="semester"><option value="1" '.($sem===1?'selected':'').'>Semester 1 · Des–Mei</option><option value="2" '.($sem===2?'selected':'').'>Semester 2 · Jun–Nov</option></select></div><div class="col-auto align-self-end"><button class="btn btn-outline-primary">Tampilkan</button></div></form></div>';
+  echo '<div class="row g-3 mb-3"><div class="col-md-4"><div class="stat-card"><div><div class="muted small">Total pemakaian</div><strong>'.number_format($totalUsage,2).' m³</strong></div></div></div><div class="col-md-4"><div class="stat-card"><div><div class="muted small">Tagihan gabungan</div><strong>Rp '.number_format($due,0,',','.').'</strong></div></div></div><div class="col-md-4"><div class="stat-card"><div><div class="muted small">Sisa tagihan</div><strong>Rp '.number_format($remaining,0,',','.').'</strong></div></div></div></div>';
+  echo '<div class="panel report">'.$doc.'<div class="mt-3"><button class="btn btn-primary" onclick="window.print()"><i class="bi bi-printer"></i> Print</button> <a class="btn btn-outline-primary" href="'.Security::e($pdfUrl).'"><i class="bi bi-file-earmark-pdf"></i> Download PDF</a></div></div>';
+ });
+}
+private function sync():void {header('Content-Type: application/json');$token=(string)($_SERVER['HTTP_X_CSRF_TOKEN']??'');if(!hash_equals(Security::csrf(),$token)){http_response_code(419);echo json_encode(['ok'=>false,'error'=>'Token tidak valid']);return;}$item=json_decode(file_get_contents('php://input'),true);if(!is_array($item)){http_response_code(400);echo json_encode(['ok'=>false,'error'=>'Payload tidak valid']);return;}try{$uuid=(string)($item['client_uuid']??'');$q=DB::p()->prepare('SELECT id FROM meter_readings WHERE client_uuid=?');$q->execute([$uuid]);$id=$q->fetchColumn();if(!$id)$id=$this->saveReading($item);echo json_encode(['ok'=>true,'client_uuid'=>$uuid,'id'=>(int)$id]);}catch(\Throwable $e){http_response_code(422);echo json_encode(['ok'=>false,'error'=>$e->getMessage()]);}}
  private function saveReading(array $d):int {$db=DB::p();$mid=(int)$d['meter_id'];$period=sprintf('%04d-%02d',(int)$d['year'],(int)$d['month']);$q=$db->prepare('SELECT * FROM meters WHERE id=?');$q->execute([$mid]);$m=$q->fetch();if(!$m)throw new \RuntimeException('Meter tidak ditemukan');$q=$db->prepare("SELECT current_reading FROM meter_readings WHERE meter_id=? AND CONCAT(reading_year,'-',LPAD(reading_month,2,'0'))<? ORDER BY reading_year DESC,reading_month DESC LIMIT 1");$q->execute([$mid,$period]);$p=$q->fetchColumn();$prev=$p===false?(float)$m['initial_reading']:(float)$p;$kind=$d['condition'];$current=(float)($d['current_reading']??$prev);$usage=0;$estimated=0;$refs=[];if($kind==='normal'){$usage=$current-$prev;if($usage<0)throw new \RuntimeException('Angka meter invalid');}elseif($kind==='rusak'){$q=$db->prepare("SELECT id,usage_m3 FROM meter_readings WHERE meter_id=? AND condition_status='normal' AND CONCAT(reading_year,'-',LPAD(reading_month,2,'0'))<? ORDER BY reading_year DESC,reading_month DESC LIMIT 3");$q->execute([$mid,$period]);$rs=$q->fetchAll();if(!$rs)throw new \RuntimeException('Data normal tidak tersedia');$refs=array_column($rs,'id');$usage=round(array_sum(array_column($rs,'usage_m3'))/count($rs),2);$estimated=1;$current=$prev;}elseif($kind==='tidak_ada'){$current=$prev;if(empty($d['note']))throw new \RuntimeException('Alasan wajib diisi');}else throw new \RuntimeException('Kondisi invalid');$q=$db->prepare('SELECT rate,factor_percent,contribution_percent FROM tariff_settings WHERE effective_from<=? ORDER BY effective_from DESC LIMIT 1');$q->execute([$period.'-01']);$tariff=$q->fetch();$rate=$tariff===false?(float)$m['tariff_tda']:(float)$tariff['rate'];$factor=$tariff===false?80.0:(float)$tariff['factor_percent'];$contribution=$tariff===false?15.0:(float)$tariff['contribution_percent'];$q=$db->prepare('INSERT INTO meter_readings(meter_id,reading_month,reading_year,recorded_at,previous_reading,current_reading,usage_m3,condition_status,is_estimated,estimate_refs,tariff_tda,factor_percent,contribution_percent,recorded_by,note,client_uuid) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');$q->execute([$mid,$d['month'],$d['year'],$d['recorded_at'],$prev,$current,$usage,$kind,$estimated,json_encode($refs),(float)$rate,$factor,$contribution,(int)Security::user()['id'],$d['note']??'',((trim((string)($d['client_uuid']??''))==='')?null:trim((string)$d['client_uuid']))]);return (int)$db->lastInsertId();}
  private function finalize(int $year,int $sem):void {
  $db=DB::p();$totalUsage=0.0;$totalBill=0.0;

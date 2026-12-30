@@ -25,6 +25,10 @@ final class Migrator
         if (!in_array('invoice_no', $batchColumns, true)) $db->exec('ALTER TABLE payment_batches ADD invoice_no VARCHAR(80) NULL UNIQUE AFTER receipt_no');
         $db->exec("UPDATE payment_batches SET invoice_no = CONCAT('INV-', year, '-S', semester, '-', LPAD(id, 4, '0')) WHERE invoice_no IS NULL");
         $db->exec("CREATE TABLE IF NOT EXISTS payment_allocations (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, batch_id BIGINT UNSIGNED NOT NULL, bill_id BIGINT UNSIGNED NOT NULL, amount DECIMAL(14,2) NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, UNIQUE KEY uq_batch_bill(batch_id,bill_id), INDEX(bill_id), FOREIGN KEY(batch_id) REFERENCES payment_batches(id) ON DELETE CASCADE, FOREIGN KEY(bill_id) REFERENCES semester_bills(id)) ENGINE=InnoDB");
+        $tariffColumns = $db->query('SHOW COLUMNS FROM tariff_settings')->fetchAll(\PDO::FETCH_COLUMN);
+        if (!in_array('regulation_basis', $tariffColumns, true)) {
+            $db->exec("ALTER TABLE tariff_settings ADD regulation_basis VARCHAR(500) NOT NULL DEFAULT '' AFTER note");
+        }
         // Newer releases combine all Watermeter/Flowmeter bills into one collective bill per semester.
         $collectiveExists = $db->query("SHOW TABLES LIKE 'semester_collective_bills'")->fetchColumn();
         $db->exec("CREATE TABLE IF NOT EXISTS semester_collective_bills (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, year SMALLINT NOT NULL, semester TINYINT NOT NULL, total_usage DECIMAL(12,2) NOT NULL, bill_amount DECIMAL(14,2) NOT NULL, status ENUM('draft','finalized') NOT NULL DEFAULT 'draft', finalized_by BIGINT UNSIGNED NULL, finalized_at DATETIME NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, UNIQUE KEY uq_collective_bill(year,semester), FOREIGN KEY(finalized_by) REFERENCES users(id) ON DELETE SET NULL) ENGINE=InnoDB");
