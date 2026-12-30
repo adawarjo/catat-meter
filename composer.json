@@ -1,0 +1,8 @@
+{
+  "name": "local/catatmeter",
+  "description": "Pencatat Meter Air PHP dan MySQL",
+  "type": "project",
+  "require": {"php": ">=8.2", "dompdf/dompdf": "^3.1", "ext-pdo": "*", "ext-pdo_mysql": "*"},
+  "autoload": {"psr-4": {"App\\": "app/"}}
+}
+
