@@ -1,0 +1,2 @@
+{"name":"PENCATAT METER AIR","short_name":"Meter Air","start_url":"./?page=dashboard","scope":"./","display":"standalone","background_color":"#f3f6fb","theme_color":"#1455c0","description":"Pencatatan pemakaian dan tagihan meter air","icons":[{"src":"assets/icon.svg","sizes":"any","type":"image/svg+xml","purpose":"any maskable"}]}
+
