@@ -675,19 +675,53 @@ private function reports():void {
  $q=$db->prepare('SELECT * FROM semester_collective_bills WHERE year=? AND semester=?');$q->execute([$year,$sem]);$collective=$q->fetch()?:null;
  $finalized=$collective&&$collective['status']==='finalized';
  $paid=$this->paidAmount($db,$year,$sem);
- $totalUsage=0.0;$totalBill=0.0;$meterRows=[];
+ $totalUsage=0.0;$totalBill=0.0;$meterRows=[];$monthTotals=array_fill_keys($months,0.0);
  foreach($rows as $r){
   if(!(str_starts_with((string)$r['code'],'WM')||str_starts_with((string)$r['code'],'FM')))continue;
   $totalUsage+=(float)$r['usage'];$totalBill+=(float)$r['bill'];$meterRows[]=$r;
+  foreach($months as $p)$monthTotals[$p]+=(float)($r['months'][$p]??0);
  }
  $due=$finalized?(float)$collective['bill_amount']:$totalBill;
  $remaining=max(0,$due-$paid);
+ $paidPercent=$due>0?min(100,(int)round($paid/$due*100)):($paid>0?100:0);
  $statusLabel=$finalized?'Final':'Draft (belum difinalisasi)';
  $printed=date('d-m-Y H:i');
  $monthNames=[];foreach($months as $p)$monthNames[]=$this->month((int)substr($p,5));
- $doc='<div class="report-head"><h1>REKAP TAGIHAN GABUNGAN SEMESTER '.$sem.' TAHUN '.$year.'</h1><p><strong>PENCATAT METER AIR</strong> · Watermeter (WM) &amp; Flowmeter (FM)</p><p>Status tagihan: <strong>'.Security::e($statusLabel).'</strong> · Dicetak: '.Security::e($printed).'</p></div>';
+ $firstPeriod=$months[0];$lastPeriod=$months[count($months)-1];
+ $periodLabel=$this->month((int)substr($firstPeriod,5)).' '.substr($firstPeriod,0,4).' – '.$this->month((int)substr($lastPeriod,5)).' '.substr($lastPeriod,0,4);
+ $years=[(int)date('Y'),$year];
+ $yrRows=$db->query('SELECT DISTINCT reading_year y FROM meter_readings UNION SELECT DISTINCT year FROM semester_collective_bills UNION SELECT DISTINCT year FROM payment_batches')->fetchAll();
+ foreach($yrRows as $yr)$years[]=(int)$yr['y'];
+ $minYear=max(2000,min($years)-1);$maxYear=min(2200,max($years)+1);
+ $yearOptions=range($minYear,$maxYear);rsort($yearOptions);
+ $isEmpty=!$meterRows||$totalUsage<=0.0;
+ if(isset($_GET['csv'])){
+  $file='rekap-tagihan-semester-'.$sem.'-'.$year.'.csv';
+  header('Content-Type: text/csv; charset=UTF-8');header('Content-Disposition: attachment; filename="'.$file.'"');
+  $out=fopen('php://output','w');fwrite($out,"\xEF\xBB\xBF");
+  fputcsv($out,['REKAP TAGIHAN GABUNGAN SEMESTER '.$sem.' TAHUN '.$year]);
+  fputcsv($out,['Periode',$periodLabel,'Status',$statusLabel]);
+  fputcsv($out,array_merge(['No','Kode','Meter','Ukuran (inci)'],$monthNames,['Total m³']));
+  $no=0;
+  foreach($meterRows as $r){
+   $no++;$line=[$no,$r['code'],$r['name'],$r['size_inch']];
+   foreach($months as $p)$line[]=number_format((float)($r['months'][$p]??0),2,'.','');
+   $line[]=number_format((float)$r['usage'],2,'.','');
+   fputcsv($out,$line);
+  }
+  $totalLine=['','','','TOTAL PEMAKAIAN'];
+  foreach($months as $p)$totalLine[]=number_format((float)$monthTotals[$p],2,'.','');
+  $totalLine[]=number_format($totalUsage,2,'.','');
+  fputcsv($out,$totalLine);
+  fputcsv($out,[]);
+  fputcsv($out,['Total tagihan gabungan semester',number_format($due,2,'.','')]);
+  fputcsv($out,['Sudah dibayar',number_format($paid,2,'.','')]);
+  fputcsv($out,['Sisa tagihan',number_format($remaining,2,'.','')]);
+  fclose($out);return;
+ }
+ $doc='<div class="report-head"><div class="report-title-row"><div><h1>REKAP TAGIHAN GABUNGAN</h1><p class="report-subtitle">Semester '.$sem.' '.$year.' · '.Security::e($periodLabel).'</p></div><div class="report-status '.($finalized?'is-final':'is-draft').'">'.Security::e($statusLabel).'</div></div><div class="report-meta"><span><strong>PENCATAT METER AIR</strong></span><span>Watermeter (WM) &amp; Flowmeter (FM)</span><span>Dicetak: '.Security::e($printed).'</span></div></div>';
  $doc.='<table class="report-table"><thead><tr><th>No</th><th>Kode</th><th>Meter</th><th>Ukuran</th>';
- foreach($monthNames as $mn)$doc.='<th>'.Security::e($mn).'</th>';
+ foreach($monthNames as $mn)$doc.='<th class="num">'.Security::e($mn).'</th>';
  $doc.='<th class="num">Total m³</th></tr></thead><tbody>';
  $no=0;
  foreach($meterRows as $r){
@@ -695,23 +729,34 @@ private function reports():void {
   foreach($months as $p)$doc.='<td class="num">'.number_format((float)($r['months'][$p]??0),2,',','.').'</td>';
   $doc.='<td class="num">'.number_format((float)$r['usage'],2,',','.').'</td></tr>';
  }
- if(!$meterRows)$doc.='<tr><td colspan="'.(5+count($months)).'">Belum ada data meter.</td></tr>';
- $doc.='</tbody><tfoot><tr><th colspan="'.(4+count($months)).'">TOTAL PEMAKAIAN</th><th class="num">'.number_format($totalUsage,2,',','.').' m³</th></tr></tfoot></table>';
- $doc.='<table class="report-summary"><tr><th>Total tagihan gabungan semester</th><td class="num">Rp '.number_format($due,0,',','.').'</td></tr><tr><th>Sudah dibayar</th><td class="num">Rp '.number_format($paid,0,',','.').'</td></tr><tr><th>Sisa tagihan</th><td class="num">Rp '.number_format($remaining,0,',','.').'</td></tr></table>';
+ if(!$meterRows)$doc.='<tr class="report-empty-row"><td colspan="'.(5+count($months)).'">Belum ada data meter.</td></tr>';
+ $doc.='</tbody><tfoot><tr><th colspan="4">TOTAL PEMAKAIAN (m³)</th>';
+ foreach($months as $p)$doc.='<th class="num">'.number_format((float)$monthTotals[$p],2,',','.').'</th>';
+ $doc.='<th class="num">'.number_format($totalUsage,2,',','.').'</th></tr></tfoot></table>';
+ $doc.='<table class="report-summary"><tr><th>Total tagihan gabungan semester</th><td class="num">Rp '.number_format($due,0,',','.').'</td></tr><tr><th>Sudah dibayar ('.$paidPercent.'%)</th><td class="num">Rp '.number_format($paid,0,',','.').'</td></tr><tr><th>Sisa tagihan</th><td class="num">Rp '.number_format($remaining,0,',','.').'</td></tr></table>';
  $doc.='<div class="report-sign"><p>Petugas: '.Security::e(Security::user()['full_name']).'</p><p>Tanda tangan: __________________</p></div>';
  if(isset($_GET['pdf'])){
   $autoload=__DIR__.'/../../vendor/autoload.php';
   if(!is_file($autoload))throw new \RuntimeException('Jalankan composer install untuk mengaktifkan Dompdf');
   require_once $autoload;
-  $pdfHtml='<!doctype html><html lang="id"><head><meta charset="utf-8"><style>body{font-family:DejaVu Sans,sans-serif;font-size:11px;color:#111}h1{font-size:16px;margin:0 0 4px}.report-head p{margin:2px 0 10px}table{width:100%;border-collapse:collapse;margin-bottom:14px}th,td{border:1px solid #555;padding:5px 6px;vertical-align:top}th{background:#eef2f7;text-align:left;font-size:10px}td.num,th.num{text-align:right}.report-summary th{width:60%}.report-sign{margin-top:30px}</style></head><body>'.$doc.'</body></html>';
+  $pdfHtml='<!doctype html><html lang="id"><head><meta charset="utf-8"><style>body{font-family:DejaVu Sans,sans-serif;font-size:11px;color:#111}h1{font-size:16px;margin:0 0 2px}.report-title-row{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}.report-subtitle{margin:0;font-size:12px}.report-status{padding:4px 8px;border:1px solid #555;font-size:10px;font-weight:700;white-space:nowrap}.report-meta{display:flex;gap:14px;flex-wrap:wrap;font-size:10px;margin:8px 0 12px;color:#333}table{width:100%;border-collapse:collapse;margin-bottom:14px}th,td{border:1px solid #555;padding:5px 6px;vertical-align:top}th{background:#eef2f7;text-align:left;font-size:10px}td.num,th.num{text-align:right}.report-table tfoot th{background:#eef3fb}.report-summary th{width:60%}.report-sign{margin-top:30px}</style></head><body>'.$doc.'</body></html>';
   $pdf=new \Dompdf\Dompdf();$pdf->loadHtml($pdfHtml);$pdf->setPaper('A4','landscape');$pdf->render();$pdf->stream('rekap-tagihan-semester-'.$sem.'-'.$year.'.pdf');return;
  }
  $pdfUrl='?'.http_build_query(['page'=>'reports','year'=>$year,'semester'=>$sem,'pdf'=>1]);
- $this->layout('Laporan',function()use($year,$sem,$doc,$pdfUrl,$finalized,$paid,$due,$remaining,$totalUsage,$totalBill){
-  echo '<div class="page-heading"><div><h1>Laporan</h1><p>Rekap tagihan gabungan Watermeter dan Flowmeter per semester.</p></div></div>';
-  echo '<div class="panel mb-3"><form class="row g-2" method="get"><input type="hidden" name="page" value="reports"><div class="col-auto"><label>Tahun</label><input class="form-control" type="number" name="year" min="2000" max="2200" value="'.$year.'" required></div><div class="col-auto"><label>Semester</label><select class="form-select" name="semester"><option value="1" '.($sem===1?'selected':'').'>Semester 1 · Des–Mei</option><option value="2" '.($sem===2?'selected':'').'>Semester 2 · Jun–Nov</option></select></div><div class="col-auto align-self-end"><button class="btn btn-outline-primary">Tampilkan</button></div></form></div>';
-  echo '<div class="row g-3 mb-3"><div class="col-md-4"><div class="stat-card"><div><div class="muted small">Total pemakaian</div><strong>'.number_format($totalUsage,2).' m³</strong></div></div></div><div class="col-md-4"><div class="stat-card"><div><div class="muted small">Tagihan gabungan</div><strong>Rp '.number_format($due,0,',','.').'</strong></div></div></div><div class="col-md-4"><div class="stat-card"><div><div class="muted small">Sisa tagihan</div><strong>Rp '.number_format($remaining,0,',','.').'</strong></div></div></div></div>';
-  echo '<div class="panel report">'.$doc.'<div class="mt-3"><button class="btn btn-primary" onclick="window.print()"><i class="bi bi-printer"></i> Print</button> <a class="btn btn-outline-primary" href="'.Security::e($pdfUrl).'"><i class="bi bi-file-earmark-pdf"></i> Download PDF</a></div></div>';
+ $csvUrl='?'.http_build_query(['page'=>'reports','year'=>$year,'semester'=>$sem,'csv'=>1]);
+ $this->layout('Laporan',function()use($year,$sem,$doc,$pdfUrl,$csvUrl,$finalized,$paid,$due,$remaining,$totalUsage,$totalBill,$paidPercent,$isEmpty,$periodLabel,$statusLabel,$monthTotals,$months,$monthNames,$meterRows,$yearOptions){
+  echo '<div class="page-heading"><div><h1>Laporan</h1><p>Rekap tagihan gabungan Watermeter dan Flowmeter per semester.</p></div><div class="report-actions no-print d-flex flex-wrap gap-2"><button class="btn btn-primary" onclick="window.print()"><i class="bi bi-printer"></i> Print</button> <a class="btn btn-outline-primary" href="'.Security::e($pdfUrl).'"><i class="bi bi-file-earmark-pdf"></i> Download PDF</a> <a class="btn btn-outline-secondary" href="'.Security::e($csvUrl).'"><i class="bi bi-filetype-csv"></i> Download CSV</a></div></div>';
+  if($isEmpty)echo '<div class="alert alert-info no-print"><i class="bi bi-info-circle"></i> Belum ada data pemakaian untuk <strong>Semester '.$sem.' '.$year.'</strong> ('.$periodLabel.'). Silakan pilih periode lain, atau <a href="?page=readings">isi pencatatan bulanan</a> / <a href="?page=import">import pencatatan</a> terlebih dahulu.</div>';
+  echo '<div class="panel mb-3 report-filter no-print"><form class="row g-3 align-items-end" method="get"><input type="hidden" name="page" value="reports"><div class="col-6 col-md-3 col-xl-2"><label class="form-label" for="reportYear">Tahun</label><select class="form-select" id="reportYear" name="year">';
+  foreach($yearOptions as $y)echo '<option value="'.$y.'" '.($y===$year?'selected':'').'>'.$y.'</option>';
+  echo '</select></div><div class="col-6 col-md-4 col-xl-3"><label class="form-label" for="reportSemester">Semester</label><select class="form-select" id="reportSemester" name="semester"><option value="1" '.($sem===1?'selected':'').'>Semester 1 · Desember–Mei</option><option value="2" '.($sem===2?'selected':'').'>Semester 2 · Juni–November</option></select></div><div class="col-12 col-md-auto"><button class="btn btn-primary" type="submit"><i class="bi bi-funnel"></i> Tampilkan</button> <a class="btn btn-outline-secondary" href="?page=reports">Periode Saat Ini</a></div><div class="col-12 col-xl ms-xl-auto"><div class="report-filter-note"><i class="bi bi-calendar3"></i> Periode: <strong>'.Security::e($periodLabel).'</strong> <span class="report-status '.($finalized?'is-final':'is-draft').' ms-1">'.Security::e($statusLabel).'</span></div></div></form></div>';
+  echo '<div class="row g-3 mb-3 report-stats no-print">';
+  foreach([['Total pemakaian',number_format($totalUsage,2,',','.').' m³','bi-droplet','Total pemakaian seluruh Watermeter &amp; Flowmeter'],['Tagihan gabungan','Rp '.number_format($due,0,',','.'),'bi-receipt',($finalized?'Tagihan final semester':'Estimasi dari pencatatan (draft)')],['Sudah dibayar','Rp '.number_format($paid,0,',','.'),'bi-check2-circle',$paidPercent.'% dari total tagihan'],['Sisa tagihan','Rp '.number_format($remaining,0,',','.'),'bi-wallet2',($remaining<=0&&$due>0?'Tagihan lunas':'Belum dibayar')]] as $c){
+   echo '<div class="col-6 col-xl-3"><div class="stat-card"><i class="bi '.Security::e($c[2]).'"></i><div><div class="muted small">'.Security::e($c[0]).'</div><strong>'.Security::e($c[1]).'</strong><div class="muted small">'.Security::e($c[3]).'</div></div></div></div>';
+  }
+  echo '</div>';
+  echo '<div class="panel mb-3 report-progress no-print"><div class="d-flex justify-content-between align-items-center mb-2"><span class="muted small"><i class="bi bi-graph-up-arrow"></i> Progres pembayaran semester '.$sem.' '.$year.'</span><strong>'.$paidPercent.'% terbayar</strong></div><div class="progress" role="progressbar" aria-valuenow="'.$paidPercent.'" aria-valuemin="0" aria-valuemax="100"><div class="progress-bar" style="width:'.$paidPercent.'%"></div></div></div>';
+  echo '<div class="panel report">'.$doc.'</div>';
  });
 }
 private function sync():void {header('Content-Type: application/json');$token=(string)($_SERVER['HTTP_X_CSRF_TOKEN']??'');if(!hash_equals(Security::csrf(),$token)){http_response_code(419);echo json_encode(['ok'=>false,'error'=>'Token tidak valid']);return;}$item=json_decode(file_get_contents('php://input'),true);if(!is_array($item)){http_response_code(400);echo json_encode(['ok'=>false,'error'=>'Payload tidak valid']);return;}try{$uuid=(string)($item['client_uuid']??'');$q=DB::p()->prepare('SELECT id FROM meter_readings WHERE client_uuid=?');$q->execute([$uuid]);$id=$q->fetchColumn();if(!$id)$id=$this->saveReading($item);echo json_encode(['ok'=>true,'client_uuid'=>$uuid,'id'=>(int)$id]);}catch(\Throwable $e){http_response_code(422);echo json_encode(['ok'=>false,'error'=>$e->getMessage()]);}}

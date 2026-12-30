@@ -54,7 +54,7 @@ Contoh file format tersedia di `database/template_pencatatan.csv` dan dapat diun
 
 ## Modul yang tersedia
 
-Dashboard, master meter, pencatatan bulanan, import pencatatan CSV, riwayat, rekap/tagihan gabungan semester, pembayaran tagihan gabungan parsial/penuh beserta invoice cetak/PDF, pengaturan tarif, pengguna, laporan HTML/print/PDF. Master meter dan tarif/pengguna/tagihan/pembayaran dikelola administrator; petugas dapat melihat meter dan membuat catatan.
+Dashboard, master meter, pencatatan bulanan, import pencatatan CSV, riwayat, rekap/tagihan gabungan semester, pembayaran tagihan gabungan parsial/penuh beserta invoice cetak/PDF, pengaturan tarif, pengguna, laporan HTML/print/PDF/CSV. Menu **Laporan** menyediakan filter Tahun dan Semester (dropdown, plus tombol *Periode Saat Ini*), keterangan rentang periode dan status tagihan, kartu ringkasan (total pemakaian, tagihan gabungan, sudah dibayar, sisa tagihan), bar progres pembayaran, tabel rekap dengan total pemakaian per bulan, serta tombol Print, Download PDF, dan Download CSV di bagian atas. Master meter dan tarif/pengguna/tagihan/pembayaran dikelola administrator; petugas dapat melihat meter dan membuat catatan.
 
 PDF memakai Dompdf melalui Composer. Untuk menjalankan secara lokal gunakan Laragon/XAMPP dengan Apache dan MySQL aktif. Browser mendukung Bootstrap, DataTables, Chart.js, SweetAlert2, dan Bootstrap Icons dari CDN; PWA menyimpan aset aplikasi inti lokal.
 
