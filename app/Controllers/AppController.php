@@ -35,30 +35,516 @@ final class AppController {
   private function meters():void {
  $db=DB::p();
  if($_SERVER['REQUEST_METHOD']==='POST'){
-  Security::requireAdmin();$id=(int)($_POST['id']??0);
-  if(($_POST['action']??'')==='delete'){$q=$db->prepare('SELECT COUNT(*) FROM meter_readings WHERE meter_id=?');$q->execute([(int)$_POST['meter_id']]);if($q->fetchColumn())throw new \RuntimeException('Meter memiliki riwayat. Ubah status menjadi nonaktif agar riwayat tetap tersimpan.');$db->prepare('DELETE FROM meters WHERE id=?')->execute([(int)$_POST['meter_id']]);header('Location: ?page=meters');return;}
-   $name=trim($_POST['name']??'');$location=trim($_POST['location']??'');$serial=trim($_POST['serial_number']??'');$installed=$_POST['installed_at']?:null;$initial=(float)($_POST['initial_reading']??0);$status=$_POST['status']??'aktif';$note=trim($_POST['note']??'');
-   if($id){$db->prepare('UPDATE meters SET name=?,location=?,serial_number=?,installed_at=?,initial_reading=?,status=?,note=? WHERE id=?')->execute([$name,$location,$serial,$installed,$initial,$status,$note,$id]);}
-   else{$type=$_POST['meter_type']??'';$size=trim($_POST['size_inch']??'');if(!in_array($type,['WM','FM'],true))throw new \RuntimeException('Pilih jenis meter WM (Watermeter) atau FM (Flowmeter).');if(!in_array($size,['1/2','1','2','3','4','6','8'],true))throw new \RuntimeException('Ukuran meter tidak valid.');$sizeCode=$size==='1/2'?'05':str_pad($size,2,'0',STR_PAD_LEFT);$prefix=$type.$sizeCode;$lockName='meter-code-'.$prefix;$lock=$db->prepare('SELECT GET_LOCK(?,10)');$lock->execute([$lockName]);if((int)$lock->fetchColumn()!==1)throw new \RuntimeException('Nomor kode sedang digunakan. Coba simpan kembali.');try{$q=$db->prepare('SELECT code FROM meters WHERE code LIKE ?');$q->execute([$prefix.'-%']);$next=1;foreach($q->fetchAll(PDO::FETCH_COLUMN) as $existing){if(preg_match('/^'.preg_quote($prefix,'/').'-(\d+)$/',$existing,$matches))$next=max($next,(int)$matches[1]+1);}$code=$prefix.'-'.str_pad((string)$next,2,'0',STR_PAD_LEFT);$db->prepare('INSERT INTO meters(code,name,location,size_inch,serial_number,installed_at,initial_reading,tariff_tda,status,note) VALUES(?,?,?,?,?,?,?,?,?,?)')->execute([$code,$name,$location,$size,$serial,$installed,$initial,3900,$status,$note]);}finally{$db->prepare('SELECT RELEASE_LOCK(?)')->execute([$lockName]);}}
-  header('Location: ?page=meters');return;
+  Security::requireAdmin();
+  $action=(string)($_POST['action']??'create');
+  $id=(int)($_POST['id']??0);
+  if($action==='delete'){
+   $meterId=(int)($_POST['meter_id']??$id);
+   if($meterId<1)throw new \RuntimeException('Meter tidak ditemukan.');
+   $q=$db->prepare('SELECT * FROM meters WHERE id=?');$q->execute([$meterId]);$old=$q->fetch();
+   if(!$old)throw new \RuntimeException('Meter tidak ditemukan.');
+   $q=$db->prepare('SELECT COUNT(*) FROM meter_readings WHERE meter_id=?');$q->execute([$meterId]);
+   if((int)$q->fetchColumn()>0)throw new \RuntimeException('Meter memiliki riwayat pencatatan. Ubah status menjadi nonaktif agar riwayat tetap tersimpan.');
+   try{$db->prepare('DELETE FROM meters WHERE id=?')->execute([$meterId]);}
+   catch(\PDOException $e){
+    if($e->getCode()==='23000')throw new \RuntimeException('Meter tidak dapat dihapus karena masih terkait data perbaikan, penggantian, atau tagihan semester. Ubah status menjadi nonaktif.');
+    throw $e;
+   }
+   $db->prepare('INSERT INTO activity_logs(user_id,action,entity,entity_id,details) VALUES(?,?,?,?,?)')->execute([(int)Security::user()['id'],'meter.delete','meters',$meterId,json_encode(['code'=>$old['code'],'name'=>$old['name']],JSON_UNESCAPED_UNICODE)]);
+   header('Location: ?page=meters&deleted=1');return;
+  }
+  $name=trim((string)($_POST['name']??''));$location=trim((string)($_POST['location']??''));$serial=trim((string)($_POST['serial_number']??''));$installed=trim((string)($_POST['installed_at']??''));$initial=trim((string)($_POST['initial_reading']??'0'));$status=(string)($_POST['status']??'aktif');$note=trim((string)($_POST['note']??''));
+  if($name==='')throw new \RuntimeException('Nama meter wajib diisi.');
+  if(strlen($name)>120)throw new \RuntimeException('Nama meter maksimal 120 karakter.');
+  if(strlen($location)>190)throw new \RuntimeException('Lokasi maksimal 190 karakter.');
+  if(strlen($serial)>80)throw new \RuntimeException('Nomor seri maksimal 80 karakter.');
+  if(!in_array($status,['aktif','nonaktif','rusak','diganti'],true))throw new \RuntimeException('Status meter tidak valid.');
+  if($installed!==''){$dt=\DateTimeImmutable::createFromFormat('!Y-m-d',$installed);if(!$dt||$dt->format('Y-m-d')!==$installed)throw new \RuntimeException('Tanggal pemasangan tidak valid.');}
+  $initial=str_replace(',','.',$initial);
+  if($initial===''||!is_numeric($initial)||(float)$initial<0)throw new \RuntimeException('Angka meter awal harus berupa angka 0 atau lebih.');
+  $initialValue=(float)$initial;$installedVal=$installed===''?null:$installed;
+  if($action==='update'){
+   if($id<1)throw new \RuntimeException('Meter tidak ditemukan.');
+   $q=$db->prepare('SELECT * FROM meters WHERE id=?');$q->execute([$id]);$old=$q->fetch();
+   if(!$old)throw new \RuntimeException('Meter tidak ditemukan.');
+   $db->prepare('UPDATE meters SET name=?,location=?,serial_number=?,installed_at=?,initial_reading=?,status=?,note=? WHERE id=?')->execute([$name,$location,$serial,$installedVal,$initialValue,$status,$note,$id]);
+   $after=['name'=>$name,'location'=>$location,'serial_number'=>$serial,'installed_at'=>$installedVal,'initial_reading'=>$initialValue,'status'=>$status,'note'=>$note];
+   $before=['name'=>$old['name'],'location'=>$old['location'],'serial_number'=>$old['serial_number'],'installed_at'=>$old['installed_at'],'initial_reading'=>$old['initial_reading'],'status'=>$old['status'],'note'=>$old['note']];
+   $db->prepare('INSERT INTO activity_logs(user_id,action,entity,entity_id,details) VALUES(?,?,?,?,?)')->execute([(int)Security::user()['id'],'meter.update','meters',$id,json_encode(['before'=>$before,'after'=>$after],JSON_UNESCAPED_UNICODE)]);
+   header('Location: ?page=meters&updated=1');return;
+  }
+  $type=(string)($_POST['meter_type']??'');$size=trim((string)($_POST['size_inch']??''));
+  if(!in_array($type,['WM','FM'],true))throw new \RuntimeException('Pilih jenis meter WM (Watermeter) atau FM (Flowmeter).');
+  if(!in_array($size,['1/2','1','2','3','4','6','8'],true))throw new \RuntimeException('Ukuran meter tidak valid.');
+  $sizeCode=$size==='1/2'?'05':str_pad($size,2,'0',STR_PAD_LEFT);$prefix=$type.$sizeCode;$lockName='meter-code-'.$prefix;
+  $lock=$db->prepare('SELECT GET_LOCK(?,10)');$lock->execute([$lockName]);
+  if((int)$lock->fetchColumn()!==1)throw new \RuntimeException('Nomor kode sedang digunakan. Coba simpan kembali.');
+  try{
+   $q=$db->prepare('SELECT code FROM meters WHERE code LIKE ?');$q->execute([$prefix.'-%']);$next=1;
+   foreach($q->fetchAll(\PDO::FETCH_COLUMN) as $existing){if(preg_match('/^'.preg_quote($prefix,'/').'-(\d+)$/',$existing,$matches))$next=max($next,(int)$matches[1]+1);}
+   $code=$prefix.'-'.str_pad((string)$next,2,'0',STR_PAD_LEFT);
+   $db->prepare('INSERT INTO meters(code,name,location,size_inch,serial_number,installed_at,initial_reading,tariff_tda,status,note) VALUES(?,?,?,?,?,?,?,?,?,?)')->execute([$code,$name,$location,$size,$serial,$installedVal,$initialValue,3900,$status,$note]);
+   $newId=(int)$db->lastInsertId();
+   $db->prepare('INSERT INTO activity_logs(user_id,action,entity,entity_id,details) VALUES(?,?,?,?,?)')->execute([(int)Security::user()['id'],'meter.create','meters',$newId,json_encode(['code'=>$code,'name'=>$name,'size_inch'=>$size,'status'=>$status],JSON_UNESCAPED_UNICODE)]);
+  }finally{$db->prepare('SELECT RELEASE_LOCK(?)')->execute([$lockName]);}
+  header('Location: ?page=meters&saved=1');return;
  }
- $edit=null;if(isset($_GET['edit'])){$q=$db->prepare('SELECT * FROM meters WHERE id=?');$q->execute([(int)$_GET['edit']]);$edit=$q->fetch();}
- $rows=$db->query('SELECT * FROM meters ORDER BY code')->fetchAll();$nextCodes=[];foreach($rows as $meter){if(preg_match('/^(WM|FM)(\d{2})-(\d+)$/',$meter['code'],$match)){$key=$match[1].$match[2];$nextCodes[$key]=max($nextCodes[$key]??1,(int)$match[3]+1);}}
- $this->layout('Master Meter',function()use($rows,$edit,$nextCodes){echo '<div class="page-heading"><div><h1>Master Meter Air</h1><p>Kode otomatis: WM = Watermeter, FM = Flowmeter; dua digit ukuran dan nomor urut.</p></div></div>';
- if((Security::user()['role']??'')==='administrator'){
-  echo '<div class="panel mb-4"><h2>'.($edit?'Edit':'Tambah').' meter</h2><form class="row g-3" method="post">'.$this->token().'<input type="hidden" name="id" value="'.(int)($edit['id']??0).'">';
-  if($edit){$prefix=substr((string)$edit['code'],0,2);echo '<div class="col-md-3"><label>Kode meter</label><input class="form-control" readonly value="'.Security::e($edit['code']).'"></div><div class="col-md-3"><label>Jenis</label><input class="form-control" readonly value="'.($prefix==='FM'?'Flowmeter':'Watermeter').'"></div><div class="col-md-3"><label>Ukuran (inci)</label><input class="form-control" readonly value="'.Security::e($edit['size_inch']).'"></div>';}
-  else{echo '<div class="col-md-3"><label>Jenis meter</label><select class="form-select" name="meter_type" id="meterType" required><option value="WM">WM · Watermeter</option><option value="FM">FM · Flowmeter</option></select></div><div class="col-md-3"><label>Ukuran (inci)</label><select class="form-select" name="size_inch" id="meterSize" required>';foreach(['1/2','1','2','3','4','6','8'] as $sz)echo '<option value="'.$sz.'">'.$sz.'"</option>';echo '</select></div><div class="col-md-3"><label>Preview kode</label><input class="form-control" id="codePreview" readonly></div>';}
-   foreach(['name'=>'Nama meter','location'=>'Lokasi pemasangan','serial_number'=>'Nomor seri','installed_at'=>'Tanggal pemasangan','initial_reading'=>'Angka meter awal','note'=>'Keterangan'] as $f=>$label){$type=$f==='installed_at'?'date':($f==='initial_reading'?'number':'text');$value=$edit[$f]??'';echo '<div class="col-md-3"><label>'.Security::e($label).'</label><input class="form-control" name="'.Security::e($f).'" type="'.$type.'" '.($f==='initial_reading'?'min="0" step="0.01"':'').' value="'.Security::e($value).'" '.($f==='name'?'required':'').'></div>';}
-  echo '<div class="col-md-3"><label>Status</label><select name="status" class="form-select">';foreach(['aktif','nonaktif','rusak','diganti'] as $st)echo '<option '.(($edit['status']??'aktif')===$st?'selected':'').'>'.$st.'</option>';echo '</select></div><div class="col-12"><button class="btn btn-primary">Simpan meter</button></div></form></div>';
-  if(!$edit)echo '<script>const meterNext='.json_encode($nextCodes).';function updateMeterCode(){const t=document.getElementById("meterType").value,s=document.getElementById("meterSize").value;const n=s==="1/2"?"05":s.padStart(2,"0"),key=t+n,seq=String(meterNext[key]||1).padStart(2,"0");document.getElementById("codePreview").value=key+"-"+seq}document.getElementById("meterType").addEventListener("change",updateMeterCode);document.getElementById("meterSize").addEventListener("change",updateMeterCode);updateMeterCode();</script>';
+ $rows=$db->query('SELECT * FROM meters ORDER BY code')->fetchAll();
+ $nextCodes=[];foreach($rows as $meter){if(preg_match('/^(WM|FM)(\d{2})-(\d+)$/',$meter['code'],$match)){$key=$match[1].$match[2];$nextCodes[$key]=max($nextCodes[$key]??1,(int)$match[3]+1);}}
+ $meterData=[];
+ foreach($rows as $m)$meterData[(int)$m['id']]=['id'=>(int)$m['id'],'code'=>$m['code'],'name'=>$m['name'],'location'=>$m['location'],'size_inch'=>$m['size_inch'],'serial_number'=>$m['serial_number'],'installed_at'=>$m['installed_at'],'initial_reading'=>$m['initial_reading'],'status'=>$m['status'],'note'=>(string)$m['note']];
+ $isAdmin=(Security::user()['role']??'')==='administrator';
+ $this->layout('Master Meter',function()use($rows,$meterData,$nextCodes,$isAdmin){
+  echo '<div class="page-heading"><div><h1>Master Meter Air</h1><p>Kode otomatis: WM = Watermeter, FM = Flowmeter; dua digit ukuran dan nomor urut.</p></div>'.($isAdmin?'<button type="button" class="btn btn-primary" id="openMeterModal"><i class="bi bi-plus-lg"></i> Tambah Meter</button>':'').'</div>';
+  if(isset($_GET['saved']))echo '<div class="alert alert-success">Meter berhasil ditambahkan.</div>';
+  if(isset($_GET['updated']))echo '<div class="alert alert-success">Data meter berhasil diperbarui.</div>';
+  if(isset($_GET['deleted']))echo '<div class="alert alert-success">Meter berhasil dihapus.</div>';
+  $tableRows=[];
+  foreach($rows as $m){
+   $st=(string)$m['status'];
+   $badge=match($st){'aktif'=>'<span class="badge text-bg-success">aktif</span>','rusak'=>'<span class="badge text-bg-warning">rusak</span>','diganti'=>'<span class="badge text-bg-info">diganti</span>',default=>'<span class="badge text-bg-secondary">'.Security::e($st).'</span>'};
+   $actions=$isAdmin?'<a href="#" class="btn btn-sm btn-outline-primary me-1 btn-edit-meter" data-id="'.(int)$m['id'].'"><i class="bi bi-pencil"></i> Edit</a><a href="#" class="btn btn-sm btn-outline-danger btn-delete-meter" data-id="'.(int)$m['id'].'"><i class="bi bi-trash"></i> Hapus</a>':'—';
+   $tableRows[]=[$m['code'],$m['name'],$m['location'],$m['size_inch'].'"',$m['serial_number'],$badge,$m['initial_reading'],$actions];
+  }
+  echo '<div class="panel">'.$this->table(['Kode','Nama','Lokasi','Ukuran','Serial','Status','Angka awal','Aksi'],$tableRows).'</div>';
+  if($isAdmin){
+   echo '<template id="meterFormTpl"><form id="meterForm" class="text-start"><input type="hidden" name="id" value="0">';
+   echo '<div id="meterEditInfo" class="row g-3 mb-3 d-none"><div class="col-md-4"><label class="form-label">Kode meter</label><input class="form-control" id="meterEditCode" readonly></div><div class="col-md-4"><label class="form-label">Jenis</label><input class="form-control" id="meterEditType" readonly></div><div class="col-md-4"><label class="form-label">Ukuran (inci)</label><input class="form-control" id="meterEditSize" readonly></div></div>';
+   echo '<div id="meterCreateInfo" class="row g-3 mb-3"><div class="col-md-4"><label class="form-label">Jenis meter</label><select class="form-select" name="meter_type" id="meterType" required><option value="WM">WM · Watermeter</option><option value="FM">FM · Flowmeter</option></select></div><div class="col-md-4"><label class="form-label">Ukuran (inci)</label><select class="form-select" name="size_inch" id="meterSize" required>';
+   foreach(['1/2','1','2','3','4','6','8'] as $sz)echo '<option value="'.$sz.'">'.$sz.'"</option>';
+   echo '</select></div><div class="col-md-4"><label class="form-label">Preview kode</label><input class="form-control" id="codePreview" readonly></div></div>';
+   echo '<div class="row g-3"><div class="col-md-6"><label class="form-label">Nama meter</label><input class="form-control" name="name" maxlength="120" required></div><div class="col-md-6"><label class="form-label">Lokasi pemasangan</label><input class="form-control" name="location" maxlength="190"></div><div class="col-md-4"><label class="form-label">Nomor seri</label><input class="form-control" name="serial_number" maxlength="80"></div><div class="col-md-4"><label class="form-label">Tanggal pemasangan</label><input class="form-control" type="date" name="installed_at"></div><div class="col-md-4"><label class="form-label">Angka meter awal</label><input class="form-control" type="number" step="0.01" min="0" name="initial_reading" value="0" required></div><div class="col-md-4"><label class="form-label">Status</label><select class="form-select" name="status"><option value="aktif">aktif</option><option value="nonaktif">nonaktif</option><option value="rusak">rusak</option><option value="diganti">diganti</option></select></div><div class="col-md-8"><label class="form-label">Keterangan</label><input class="form-control" name="note" maxlength="500"></div></div></form></template>';
+   echo '<script>window.meterData='.json_encode($meterData,JSON_UNESCAPED_UNICODE|JSON_HEX_TAG|JSON_HEX_APOS|JSON_HEX_AMP|JSON_HEX_QUOT).';window.meterNext='.json_encode($nextCodes).';</script>';
+   echo <<<'JS'
+<script>
+(function () {
+  const openBtn = document.getElementById('openMeterModal');
+  if (!openBtn) return;
+  const csrf = document.querySelector('meta[name="csrf-token"]').content;
+  const meters = window.meterData || {};
+  const formHtml = document.getElementById('meterFormTpl').innerHTML;
+  const nextCodes = window.meterNext || {};
+  function submitPost(fields) {
+    const form = document.createElement('form');
+    form.method = 'post';
+    form.action = '?page=meters';
+    form.style.display = 'none';
+    Object.keys(fields).forEach(function (key) {
+      const input = document.createElement('input');
+      input.type = 'hidden'; input.name = key; input.value = fields[key];
+      form.appendChild(input);
+    });
+    document.body.appendChild(form);
+    form.submit();
+  }
+  function updateMeterCode() {
+    const form = document.getElementById('meterForm');
+    if (!form) return;
+    const t = form.elements.meter_type.value;
+    const s = form.elements.size_inch.value;
+    const n = s === '1/2' ? '05' : s.padStart(2, '0');
+    const key = t + n;
+    const seq = String(nextCodes[key] || 1).padStart(2, '0');
+    document.getElementById('codePreview').value = key + '-' + seq;
+  }
+  function openMeterModal(meter) {
+    const editing = !!meter;
+    Swal.fire({
+      title: editing ? 'Edit Meter' : 'Tambah Meter',
+      html: formHtml,
+      width: 780,
+      showCancelButton: true,
+      confirmButtonText: editing ? 'Simpan Perubahan' : 'Simpan Meter',
+      cancelButtonText: 'Batal',
+      confirmButtonColor: '#1455c0',
+      focusConfirm: false,
+      didOpen: function () {
+        const form = document.getElementById('meterForm');
+        const editInfo = document.getElementById('meterEditInfo');
+        const createInfo = document.getElementById('meterCreateInfo');
+        if (editing) {
+          createInfo.classList.add('d-none');
+          editInfo.classList.remove('d-none');
+          document.getElementById('meterEditCode').value = meter.code || '';
+          document.getElementById('meterEditType').value = String(meter.code || '').startsWith('FM') ? 'Flowmeter' : 'Watermeter';
+          document.getElementById('meterEditSize').value = meter.size_inch || '';
+          form.elements.id.value = meter.id;
+          form.elements.name.value = meter.name || '';
+          form.elements.location.value = meter.location || '';
+          form.elements.serial_number.value = meter.serial_number || '';
+          form.elements.installed_at.value = meter.installed_at || '';
+          form.elements.initial_reading.value = meter.initial_reading !== null && meter.initial_reading !== undefined ? meter.initial_reading : '0';
+          form.elements.status.value = meter.status || 'aktif';
+          form.elements.note.value = meter.note || '';
+        } else {
+          editInfo.classList.add('d-none');
+          createInfo.classList.remove('d-none');
+          form.elements.id.value = '0';
+          form.elements.initial_reading.value = '0';
+          form.elements.status.value = 'aktif';
+          form.elements.meter_type.addEventListener('change', updateMeterCode);
+          form.elements.size_inch.addEventListener('change', updateMeterCode);
+          updateMeterCode();
+        }
+      },
+      preConfirm: function () {
+        const form = document.getElementById('meterForm');
+        if (!form.reportValidity()) return false;
+        const data = Object.fromEntries(new FormData(form).entries());
+        if (data.name.trim() === '') {
+          Swal.showValidationMessage('Nama meter wajib diisi.');
+          return false;
+        }
+        if (String(data.initial_reading).trim() === '' || Number(data.initial_reading) < 0) {
+          Swal.showValidationMessage('Angka meter awal harus berupa angka 0 atau lebih.');
+          return false;
+        }
+        return data;
+      }
+    }).then(function (result) {
+      if (!result.isConfirmed || !result.value) return;
+      submitPost(Object.assign({}, result.value, {
+        _csrf: csrf,
+        action: editing ? 'update' : 'create',
+        id: editing ? meter.id : 0
+      }));
+    });
+  }
+  openBtn.addEventListener('click', function () { openMeterModal(null); });
+  document.querySelectorAll('.btn-edit-meter').forEach(function (btn) {
+    btn.addEventListener('click', function (e) {
+      e.preventDefault();
+      const m = meters[btn.getAttribute('data-id')];
+      if (m) openMeterModal(m);
+    });
+  });
+  document.querySelectorAll('.btn-delete-meter').forEach(function (btn) {
+    btn.addEventListener('click', function (e) {
+      e.preventDefault();
+      const m = meters[btn.getAttribute('data-id')];
+      if (!m) return;
+      Swal.fire({
+        title: 'Hapus Meter?',
+        html: 'Meter <strong>' + m.code + '</strong> (' + m.name + ') akan dihapus permanen. Meter yang memiliki riwayat pencatatan tidak dapat dihapus; gunakan status nonaktif.',
+        icon: 'warning',
+        showCancelButton: true,
+        confirmButtonText: 'Ya, Hapus',
+        cancelButtonText: 'Batal',
+        confirmButtonColor: '#dc3545',
+        reverseButtons: true
+      }).then(function (result) {
+        if (result.isConfirmed) submitPost({ _csrf: csrf, action: 'delete', meter_id: m.id, id: m.id });
+      });
+    });
+  });
+})();
+</script>
+JS;
+  }
+ });
+}
+private function readings():void {
+ $db=DB::p();
+ if($_SERVER['REQUEST_METHOD']==='POST'){
+  $action=(string)($_POST['action']??'create');
+  $id=(int)($_POST['reading_id']??0);
+  if($action==='delete-reading'){
+   Security::requireAdmin();
+   if($id<1)throw new \RuntimeException('Pencatatan tidak ditemukan.');
+   $db->beginTransaction();
+   try{
+    $q=$db->prepare('SELECT r.*,m.initial_reading,m.code,m.name FROM meter_readings r JOIN meters m ON m.id=r.meter_id WHERE r.id=? FOR UPDATE');$q->execute([$id]);$old=$q->fetch();
+    if(!$old)throw new \RuntimeException('Pencatatan tidak ditemukan.');
+    $month=(int)$old['reading_month'];$year=(int)$old['reading_year'];$billYear=$month===12?$year+1:$year;$semester=($month===12||$month<=5)?1:2;
+    $q=$db->prepare("SELECT COUNT(*) FROM semester_collective_bills WHERE year=? AND semester=? AND status='finalized'");$q->execute([$billYear,$semester]);
+    if($q->fetchColumn())throw new \RuntimeException('Pencatatan tidak dapat dihapus karena tagihan semester sudah difinalisasi.');
+    $q=$db->prepare("SELECT current_reading FROM meter_readings WHERE meter_id=? AND id<>? AND (reading_year<? OR (reading_year=? AND reading_month<?)) ORDER BY reading_year DESC,reading_month DESC LIMIT 1");$q->execute([$old['meter_id'],$id,$year,$year,$month]);$prior=$q->fetchColumn();
+    $lastCurrent=$prior===false?(float)$old['initial_reading']:(float)$prior;
+    $db->prepare('DELETE FROM meter_readings WHERE id=?')->execute([$id]);
+    $db->prepare('INSERT INTO activity_logs(user_id,action,entity,entity_id,details) VALUES(?,?,?,?,?)')->execute([(int)Security::user()['id'],'reading.delete','meter_readings',$id,json_encode(['meter_id'=>$old['meter_id'],'code'=>$old['code'],'name'=>$old['name'],'period'=>sprintf('%04d-%02d',$year,$month),'previous_reading'=>$old['previous_reading'],'current_reading'=>$old['current_reading'],'usage_m3'=>$old['usage_m3'],'condition_status'=>$old['condition_status']],JSON_UNESCAPED_UNICODE)]);
+    $this->recalculateFutureReadings($db,(int)$old['meter_id'],$year,$month,$lastCurrent);
+    $db->commit();header('Location: ?page=readings&deleted=1');return;
+   }catch(\Throwable $e){if($db->inTransaction())$db->rollBack();throw $e;}
+  }
+  if($action==='update-reading'){
+   if($id<1)throw new \RuntimeException('Pencatatan tidak ditemukan.');
+   $db->beginTransaction();
+   try{
+    $q=$db->prepare('SELECT r.*,m.initial_reading,m.code,m.name FROM meter_readings r JOIN meters m ON m.id=r.meter_id WHERE r.id=? FOR UPDATE');$q->execute([$id]);$old=$q->fetch();
+    if(!$old)throw new \RuntimeException('Pencatatan tidak ditemukan.');
+    $month=(int)$old['reading_month'];$year=(int)$old['reading_year'];$billYear=$month===12?$year+1:$year;$semester=($month===12||$month<=5)?1:2;
+    $q=$db->prepare("SELECT COUNT(*) FROM semester_collective_bills WHERE year=? AND semester=? AND status='finalized'");$q->execute([$billYear,$semester]);
+    if($q->fetchColumn())throw new \RuntimeException('Pencatatan tidak dapat diedit karena tagihan semester sudah difinalisasi.');
+    $q=$db->prepare("SELECT current_reading FROM meter_readings WHERE meter_id=? AND id<>? AND (reading_year<? OR (reading_year=? AND reading_month<?)) ORDER BY reading_year DESC,reading_month DESC LIMIT 1");$q->execute([$old['meter_id'],$id,$year,$year,$month]);$prior=$q->fetchColumn();
+    $previous=$prior===false?(float)$old['initial_reading']:(float)$prior;
+    $condition=(string)($_POST['condition']??'');
+    if(!in_array($condition,['normal','rusak','tidak_ada'],true))throw new \RuntimeException('Kondisi meter tidak valid.');
+    $note=trim((string)($_POST['note']??''));
+    $recorded=trim((string)($_POST['recorded_at']??$old['recorded_at']));
+    $dt=\DateTimeImmutable::createFromFormat('!Y-m-d',$recorded);
+    if(!$dt||$dt->format('Y-m-d')!==$recorded)throw new \RuntimeException('Tanggal pencatatan tidak valid.');
+    $current=$previous;$usage=0.0;$estimated=0;$refs=[];
+    if($condition==='normal'){
+     $raw=str_replace(',','.',trim((string)($_POST['current_reading']??'')));
+     if($raw===''||!is_numeric($raw))throw new \RuntimeException('Angka meter sekarang wajib diisi.');
+     $current=(float)$raw;$usage=$current-$previous;
+     if($usage<0)throw new \RuntimeException('Angka meter sekarang tidak boleh lebih kecil daripada angka sebelumnya.');
+    }elseif($condition==='rusak'){
+     $q=$db->prepare("SELECT id,usage_m3 FROM meter_readings WHERE meter_id=? AND id<>? AND condition_status='normal' AND is_estimated=0 AND (reading_year<? OR (reading_year=? AND reading_month<?)) ORDER BY reading_year DESC,reading_month DESC LIMIT 3");$q->execute([$old['meter_id'],$id,$year,$year,$month]);$refsRows=$q->fetchAll();
+     if(!$refsRows)throw new \RuntimeException('Belum ada pencatatan normal untuk menghitung estimasi.');
+     $refs=array_column($refsRows,'id');$usage=round(array_sum(array_column($refsRows,'usage_m3'))/count($refsRows),2);$estimated=1;$current=$previous;
+    }elseif($condition==='tidak_ada'){
+     $current=$previous;
+     if($note==='')throw new \RuntimeException('Alasan tidak ada pemakaian wajib diisi.');
+    }
+    $db->prepare('UPDATE meter_readings SET recorded_at=?,previous_reading=?,current_reading=?,usage_m3=?,condition_status=?,is_estimated=?,estimate_refs=?,note=? WHERE id=?')->execute([$recorded,$previous,$current,$usage,$condition,$estimated,json_encode($refs),$note,$id]);
+    $after=['recorded_at'=>$recorded,'previous_reading'=>$previous,'current_reading'=>$current,'usage_m3'=>$usage,'condition'=>$condition,'is_estimated'=>$estimated,'note'=>$note];
+    $db->prepare('INSERT INTO activity_logs(user_id,action,entity,entity_id,details) VALUES(?,?,?,?,?)')->execute([(int)Security::user()['id'],'reading.correct','meter_readings',$id,json_encode(['before'=>$old,'after'=>$after],JSON_UNESCAPED_UNICODE)]);
+    $this->recalculateFutureReadings($db,(int)$old['meter_id'],$year,$month,$current);
+    $db->commit();header('Location: ?page=readings&saved=1');return;
+   }catch(\Throwable $e){if($db->inTransaction())$db->rollBack();throw $e;}
+  }
+  $db->beginTransaction();
+  try{
+   $mid=(int)($_POST['meter_id']??0);$month=(int)($_POST['month']??0);$year=(int)($_POST['year']??0);
+   if($month<1||$month>12)throw new \RuntimeException('Bulan pemakaian tidak valid.');
+   if($year<2000||$year>2200)throw new \RuntimeException('Tahun pemakaian tidak valid.');
+   $recorded=trim((string)($_POST['recorded_at']??''));
+   $dt=\DateTimeImmutable::createFromFormat('!Y-m-d',$recorded);
+   if(!$dt||$dt->format('Y-m-d')!==$recorded)throw new \RuntimeException('Tanggal pencatatan tidak valid.');
+   $period=sprintf('%04d-%02d',$year,$month);
+   $billYear=$month===12?$year+1:$year;$semester=($month===12||$month<=5)?1:2;
+   $q=$db->prepare("SELECT COUNT(*) FROM semester_collective_bills WHERE year=? AND semester=? AND status='finalized'");$q->execute([$billYear,$semester]);
+   if($q->fetchColumn())throw new \RuntimeException('Tagihan semester sudah difinalisasi; pencatatan tidak dapat ditambahkan.');
+   $q=$db->prepare('SELECT * FROM meters WHERE id=? FOR UPDATE');$q->execute([$mid]);$m=$q->fetch();
+   if(!$m)throw new \RuntimeException('Meter tidak ditemukan.');
+   $q=$db->prepare('SELECT COUNT(*) FROM meter_readings WHERE meter_id=? AND reading_year=? AND reading_month=?');$q->execute([$mid,$year,$month]);
+   if((int)$q->fetchColumn()>0)throw new \RuntimeException('Pencatatan untuk meter dan periode ini sudah ada. Gunakan tombol Edit pada daftar.');
+   $q=$db->prepare("SELECT current_reading FROM meter_readings WHERE meter_id=? AND CONCAT(reading_year,'-',LPAD(reading_month,2,'0'))<? ORDER BY reading_year DESC,reading_month DESC LIMIT 1");$q->execute([$mid,$period]);$x=$q->fetchColumn();
+   $prev=$x===false?(float)$m['initial_reading']:(float)$x;
+   $kind=(string)($_POST['condition']??'');
+   if(!in_array($kind,['normal','rusak','tidak_ada'],true))throw new \RuntimeException('Kondisi tidak valid.');
+   $note=trim((string)($_POST['note']??''));
+   $current=$prev;$usage=0.0;$est=0;$refs=[];
+   if($kind==='normal'){
+    $raw=str_replace(',','.',trim((string)($_POST['current_reading']??'')));
+    if($raw===''||!is_numeric($raw))throw new \RuntimeException('Angka meter sekarang wajib diisi.');
+    $current=(float)$raw;$usage=$current-$prev;
+    if($usage<0)throw new \RuntimeException('Angka sekarang lebih kecil dari sebelumnya.');
+   }elseif($kind==='rusak'){
+    $q=$db->prepare("SELECT id,usage_m3 FROM meter_readings WHERE meter_id=? AND condition_status='normal' AND CONCAT(reading_year,'-',LPAD(reading_month,2,'0'))<? ORDER BY reading_year DESC,reading_month DESC LIMIT 3");$q->execute([$mid,$period]);$r=$q->fetchAll();
+    if(!$r)throw new \RuntimeException('Data normal untuk estimasi belum tersedia.');
+    $refs=array_column($r,'id');$usage=round(array_sum(array_column($r,'usage_m3'))/count($r),2);$est=1;$current=$prev;
+   }elseif($kind==='tidak_ada'){
+    $current=$prev;
+    if($note==='')throw new \RuntimeException('Alasan tidak ada pemakaian wajib diisi.');
+   }
+   $q=$db->prepare('SELECT rate,factor_percent,contribution_percent FROM tariff_settings WHERE effective_from<=? ORDER BY effective_from DESC LIMIT 1');$q->execute([$period.'-01']);$tariff=$q->fetch();
+   $rate=$tariff===false?(float)$m['tariff_tda']:(float)$tariff['rate'];$factor=$tariff===false?80.0:(float)$tariff['factor_percent'];$contribution=$tariff===false?15.0:(float)$tariff['contribution_percent'];
+   $q=$db->prepare('INSERT INTO meter_readings(meter_id,reading_month,reading_year,recorded_at,previous_reading,current_reading,usage_m3,condition_status,is_estimated,estimate_refs,tariff_tda,factor_percent,contribution_percent,recorded_by,note,client_uuid) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
+   $q->execute([$mid,$month,$year,$recorded,$prev,$current,$usage,$kind,$est,json_encode($refs),(float)$rate,$factor,$contribution,(int)Security::user()['id'],$note,((trim((string)($_POST['client_uuid']??''))==='')?null:trim((string)$_POST['client_uuid']))]);
+   $newId=(int)$db->lastInsertId();
+   $db->prepare('INSERT INTO activity_logs(user_id,action,entity,entity_id,details) VALUES(?,?,?,?,?)')->execute([(int)Security::user()['id'],'reading.create','meter_readings',$newId,json_encode(['meter_id'=>$mid,'period'=>$period,'usage'=>$usage],JSON_UNESCAPED_UNICODE)]);
+   $db->commit();header('Location: ?page=readings&saved=1');return;
+  }catch(\Throwable $e){
+   if($db->inTransaction())$db->rollBack();
+   if($e instanceof \PDOException&&$e->getCode()==='23000'){
+    if(str_contains($e->getMessage(),'uq_meter_period'))throw new \RuntimeException('Pencatatan untuk meter dan periode ini sudah ada. Gunakan tombol Edit pada daftar.');
+    throw new \RuntimeException('Data pencatatan duplikat. Muat ulang halaman lalu coba lagi.');
+   }
+   throw $e;
+  }
  }
-  echo $this->table(['Kode','Nama','Lokasi','Ukuran','Serial','Status','Angka awal','Aksi'],array_map(fn($m)=>[$m['code'],$m['name'],$m['location'],$m['size_inch'].'"',$m['serial_number'],$m['status'],$m['initial_reading'],'<a class="btn btn-sm btn-outline-primary" href="?page=meters&edit='.$m['id'].'">Edit meter</a>'],$rows));});
-}private function readings():void {
-   if($_SERVER['REQUEST_METHOD']==='POST'){$db=DB::p();$db->beginTransaction();try{$mid=(int)$_POST['meter_id'];$month=(int)$_POST['month'];$year=(int)$_POST['year'];$period=sprintf('%04d-%02d',$year,$month);$q=$db->prepare('SELECT * FROM meters WHERE id=? FOR UPDATE');$q->execute([$mid]);$m=$q->fetch();if(!$m)throw new \RuntimeException('Meter tidak ditemukan');$q=$db->prepare("SELECT current_reading FROM meter_readings WHERE meter_id=? AND CONCAT(reading_year,'-',LPAD(reading_month,2,'0'))<? ORDER BY reading_year DESC,reading_month DESC LIMIT 1");$q->execute([$mid,$period]);$x=$q->fetchColumn();$prev=$x===false?(float)$m['initial_reading']:(float)$x;$kind=$_POST['condition'];$current=(float)($_POST['current_reading']??$prev);$usage=0.0;$est=0;$refs=[];if($kind==='normal'){$usage=$current-$prev;if($usage<0)throw new \RuntimeException('Angka sekarang lebih kecil dari sebelumnya');}elseif($kind==='rusak'){$q=$db->prepare("SELECT id,usage_m3 FROM meter_readings WHERE meter_id=? AND condition_status='normal' AND CONCAT(reading_year,'-',LPAD(reading_month,2,'0'))<? ORDER BY reading_year DESC,reading_month DESC LIMIT 3");$q->execute([$mid,$period]);$r=$q->fetchAll();if(!$r)throw new \RuntimeException('Data normal untuk estimasi belum tersedia');$refs=array_column($r,'id');$usage=round(array_sum(array_column($r,'usage_m3'))/count($r),2);$est=1;$current=$prev;}elseif($kind==='tidak_ada'){$current=$prev;if(trim($_POST['note']??'')==='')throw new \RuntimeException('Alasan tidak ada pemakaian wajib diisi');}else throw new \RuntimeException('Kondisi tidak valid');$q=$db->prepare('SELECT rate,factor_percent,contribution_percent FROM tariff_settings WHERE effective_from<=? ORDER BY effective_from DESC LIMIT 1');$q->execute([$period.'-01']);$tariff=$q->fetch();$rate=$tariff===false?(float)$m['tariff_tda']:(float)$tariff['rate'];$factor=$tariff===false?80.0:(float)$tariff['factor_percent'];$contribution=$tariff===false?15.0:(float)$tariff['contribution_percent'];$q=$db->prepare('INSERT INTO meter_readings(meter_id,reading_month,reading_year,recorded_at,previous_reading,current_reading,usage_m3,condition_status,is_estimated,estimate_refs,tariff_tda,factor_percent,contribution_percent,recorded_by,note,client_uuid) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');$q->execute([$mid,$month,$year,$_POST['recorded_at'],$prev,$current,$usage,$kind,$est,json_encode($refs),(float)$rate,$factor,$contribution,(int)Security::user()['id'],trim($_POST['note']??''),((trim((string)($_POST['client_uuid']??''))==='')?null:trim((string)$_POST['client_uuid']))]);$id=(int)$db->lastInsertId();$db->prepare('INSERT INTO activity_logs(user_id,action,entity,entity_id,details) VALUES(?,?,?,?,?)')->execute([(int)Security::user()['id'],'reading.create','meter_readings',$id,json_encode(['usage'=>$usage])]);$db->commit();header('Location: ?page=history&saved=1');return;}catch(\Throwable $e){$db->rollBack();throw $e;}}
-   $meters=DB::p()->query("SELECT * FROM meters WHERE status IN ('aktif','rusak') ORDER BY code")->fetchAll();$p=(new \DateTimeImmutable('first day of this month'))->modify('-1 month');
-   $this->layout('Pencatatan Bulanan',function()use($meters,$p){echo '<div class="page-heading"><div><h1>Pencatatan Bulanan</h1><p>Pencatatan bulan berikutnya untuk periode pemakaian sebelumnya.</p></div><a class="btn btn-outline-primary" href="?page=import"><i class="bi bi-upload"></i> Import CSV</a></div><div class="panel"><form method="post" id="readingForm">'.$this->token().'<input type="hidden" name="client_uuid" id="client_uuid"><div class="row g-3"><div class="col-md-5"><label>Meter</label><select required name="meter_id" class="form-select"><option value="">Pilih meter</option>';foreach($meters as $m)echo '<option value="'.(int)$m['id'].'">'.Security::e($m['code'].' · '.$m['name'].' · '.$m['size_inch'].' inci').'</option>';echo '</select></div><div class="col-6 col-md-2"><label>Bulan pemakaian</label><select name="month" class="form-select">';for($n=1;$n<=12;$n++)echo '<option value="'.$n.'" '.((int)$p->format('n')===$n?'selected':'').'>'.$this->month($n).'</option>';echo '</select></div><div class="col-6 col-md-2"><label>Tahun</label><input name="year" type="number" class="form-control" value="'.$p->format('Y').'" required></div><div class="col-md-3"><label>Tanggal pencatatan</label><input name="recorded_at" type="date" class="form-control" value="'.date('Y-m-d').'" required></div><div class="col-md-4"><label>Kondisi meter</label><select name="condition" id="condition" class="form-select"><option value="normal">Normal</option><option value="rusak">Rusak · estimasi rata-rata</option><option value="tidak_ada">Tidak ada pemakaian</option></select></div><div class="col-md-4" id="currentWrap"><label>Angka meter sekarang</label><input name="current_reading" type="number" step="0.01" class="form-control" required></div><div class="col-12"><label>Keterangan / alasan</label><textarea name="note" class="form-control" rows="2"></textarea></div><div class="col-12"><button class="btn btn-primary btn-lg">Simpan pencatatan</button></div></div></form></div><script>$("#condition").on("change",function(){const normal=this.value==="normal";$("#currentWrap").toggle(normal);$("#currentWrap input").prop("required",normal)});</script>';});
-  }  private function importReadingsPage():void {
+ $meters=$db->query("SELECT * FROM meters WHERE status IN ('aktif','rusak') ORDER BY code")->fetchAll();
+ $p=(new \DateTimeImmutable('first day of this month'))->modify('-1 month');
+ $rows=$db->query('SELECT r.*,m.code,m.name,u.full_name FROM meter_readings r JOIN meters m ON m.id=r.meter_id JOIN users u ON u.id=r.recorded_by ORDER BY r.reading_year DESC,r.reading_month DESC,m.code')->fetchAll();
+ $readingData=[];
+ foreach($rows as $r){$readingData[(int)$r['id']]=['id'=>(int)$r['id'],'code'=>$r['code'],'name'=>$r['name'],'period'=>$this->month((int)$r['reading_month']).' '.$r['reading_year'],'recorded_at'=>$r['recorded_at'],'condition_status'=>$r['condition_status'],'current_reading'=>$r['current_reading'],'previous_reading'=>$r['previous_reading'],'note'=>(string)$r['note'],'is_estimated'=>(int)$r['is_estimated']];}
+ $isAdmin=(Security::user()['role']??'')==='administrator';
+ $this->layout('Pencatatan Bulanan',function()use($meters,$p,$rows,$readingData,$isAdmin){
+  echo '<div class="page-heading"><div><h1>Pencatatan Bulanan</h1><p>Catat pembacaan meter bulanan. Tambah, edit, dan hapus pencatatan melalui modal.</p></div><div class="d-flex flex-wrap gap-2"><a class="btn btn-outline-primary" href="?page=import"><i class="bi bi-upload"></i> Import CSV</a><button type="button" class="btn btn-primary" id="openReadingModal"><i class="bi bi-plus-lg"></i> Catat Meter</button></div></div>';
+  if(isset($_GET['saved']))echo '<div class="alert alert-success">Pencatatan berhasil disimpan.</div>';
+  if(isset($_GET['deleted']))echo '<div class="alert alert-success">Pencatatan berhasil dihapus.</div>';
+  if(!$rows){
+   echo '<div class="panel"><p class="mb-3">Belum ada pencatatan meter tersimpan.</p><button type="button" class="btn btn-primary" onclick="document.getElementById(\'openReadingModal\').click()">Buat pencatatan pertama</button></div>';
+  }else{
+   $tableRows=[];
+   foreach($rows as $r){
+    $cond=$r['is_estimated']?'Estimasi rusak':match($r['condition_status']){'normal'=>'Normal','rusak'=>'Rusak','tidak_ada'=>'Tidak ada pemakaian','penggantian'=>'Penggantian',default=>(string)$r['condition_status']};
+    $actions='<a href="#" class="btn btn-sm btn-outline-primary me-1 btn-edit-reading" data-id="'.(int)$r['id'].'"><i class="bi bi-pencil"></i> Edit</a>';
+    if($isAdmin)$actions.='<a href="#" class="btn btn-sm btn-outline-danger btn-delete-reading" data-id="'.(int)$r['id'].'"><i class="bi bi-trash"></i> Hapus</a>';
+    $tableRows[]=[$this->month((int)$r['reading_month']).' '.$r['reading_year'],$r['code'],$r['name'],number_format((float)$r['previous_reading'],2),number_format((float)$r['current_reading'],2),number_format((float)$r['usage_m3'],2).' m³',$cond,$r['full_name'],$actions];
+   }
+   echo '<div class="panel">'.$this->table(['Periode','Kode','Meter','Angka sebelumnya','Angka sekarang','Pemakaian','Kondisi','Petugas','Aksi'],$tableRows).'</div>';
+  }
+  echo '<template id="readingFormTpl"><form id="readingForm" class="text-start" onsubmit="return false"><input type="hidden" name="client_uuid" id="client_uuid">';
+  echo '<div id="readingEditInfo" class="reading-info mb-3 d-none"><div class="fw-semibold" id="readingInfoMeter"></div><div class="small text-muted" id="readingInfoPeriod"></div></div>';
+  echo '<div id="readingCreateInfo" class="row g-3 mb-3"><div class="col-md-5"><label class="form-label">Meter</label><select required name="meter_id" class="form-select"><option value="">Pilih meter</option>';
+  foreach($meters as $m)echo '<option value="'.(int)$m['id'].'">'.Security::e($m['code'].' · '.$m['name'].' · '.$m['size_inch'].' inci').'</option>';
+  echo '</select></div><div class="col-6 col-md-4"><label class="form-label">Bulan pemakaian</label><select name="month" class="form-select">';
+  for($n=1;$n<=12;$n++)echo '<option value="'.$n.'" '.((int)$p->format('n')===$n?'selected':'').'>'.$this->month($n).'</option>';
+  echo '</select></div><div class="col-6 col-md-3"><label class="form-label">Tahun</label><input name="year" type="number" min="2000" max="2200" class="form-control" value="'.$p->format('Y').'" required></div></div>';
+  echo '<div class="row g-3"><div class="col-md-6"><label class="form-label">Tanggal pencatatan</label><input name="recorded_at" type="date" class="form-control" value="'.date('Y-m-d').'" required></div><div class="col-md-6"><label class="form-label">Kondisi meter</label><select name="condition" id="condition" class="form-select"><option value="normal">Normal</option><option value="rusak">Rusak · estimasi rata-rata</option><option value="tidak_ada">Tidak ada pemakaian</option></select></div><div class="col-md-6" id="currentWrap"><label class="form-label">Angka meter sekarang</label><input name="current_reading" type="number" step="0.01" min="0" class="form-control" required><div class="form-text" id="readingPrevInfo">Angka sebelumnya dihitung otomatis dari pencatatan terakhir meter.</div></div><div class="col-12"><label class="form-label">Keterangan / alasan</label><textarea name="note" class="form-control" rows="2"></textarea><div class="form-text" id="readingConditionHelp"></div></div></div></form></template>';
+  echo '<script>window.readingData='.json_encode($readingData,JSON_UNESCAPED_UNICODE|JSON_HEX_TAG|JSON_HEX_APOS|JSON_HEX_AMP|JSON_HEX_QUOT).';</script>';
+  echo <<<'JS'
+<script>
+(function () {
+  const csrf = document.querySelector('meta[name="csrf-token"]').content;
+  const readings = window.readingData || {};
+  const formHtml = document.getElementById('readingFormTpl').innerHTML;
+  function submitPost(fields) {
+    const form = document.createElement('form');
+    form.method = 'post';
+    form.action = '?page=readings';
+    form.style.display = 'none';
+    Object.keys(fields).forEach(function (key) {
+      const input = document.createElement('input');
+      input.type = 'hidden'; input.name = key; input.value = fields[key];
+      form.appendChild(input);
+    });
+    document.body.appendChild(form);
+    form.submit();
+  }
+  function makeUuid() {
+    if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) {
+      const r = Math.random() * 16 | 0, v = c === 'x' ? r : (r & 0x3 | 0x8);
+      return v.toString(16);
+    });
+  }
+  function updateReadingCondition(form) {
+    const cond = form.elements.condition.value;
+    const wrap = document.getElementById('currentWrap');
+    const help = document.getElementById('readingConditionHelp');
+    const input = form.elements.current_reading;
+    if (cond === 'normal') {
+      wrap.classList.remove('d-none');
+      input.required = true;
+      help.textContent = 'Pemakaian dihitung dari selisih angka sekarang dengan angka sebelumnya.';
+    } else if (cond === 'rusak') {
+      wrap.classList.add('d-none');
+      input.required = false;
+      help.textContent = 'Pemakaian diestimasi dari rata-rata 3 pemakaian normal terakhir. Angka sekarang mengikuti angka sebelumnya.';
+    } else {
+      wrap.classList.add('d-none');
+      input.required = false;
+      help.textContent = 'Pemakaian 0 m³. Tuliskan alasan pada keterangan.';
+    }
+  }
+  function openReadingModal(reading) {
+    const editing = !!reading;
+    Swal.fire({
+      title: editing ? 'Edit Pencatatan' : 'Catat Meter',
+      html: formHtml,
+      width: 720,
+      showCancelButton: true,
+      confirmButtonText: editing ? 'Simpan Koreksi' : 'Simpan Pencatatan',
+      cancelButtonText: 'Batal',
+      confirmButtonColor: '#1455c0',
+      focusConfirm: false,
+      didOpen: function () {
+        const form = document.getElementById('readingForm');
+        const createInfo = document.getElementById('readingCreateInfo');
+        const editInfo = document.getElementById('readingEditInfo');
+        if (editing) {
+          createInfo.classList.add('d-none');
+          editInfo.classList.remove('d-none');
+          form.elements.meter_id.disabled = true;
+          form.elements.month.disabled = true;
+          form.elements.year.disabled = true;
+          document.getElementById('readingInfoMeter').textContent = reading.code + ' · ' + reading.name;
+          document.getElementById('readingInfoPeriod').textContent = 'Periode ' + reading.period;
+          document.getElementById('readingPrevInfo').textContent = 'Angka sebelumnya: ' + Number(reading.previous_reading).toLocaleString('id-ID', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+          form.elements.recorded_at.value = reading.recorded_at || '';
+          form.elements.condition.value = (reading.condition_status === 'rusak' || reading.condition_status === 'tidak_ada') ? reading.condition_status : 'normal';
+          form.elements.current_reading.value = reading.current_reading !== null && reading.current_reading !== undefined ? reading.current_reading : '';
+          form.elements.note.value = reading.note || '';
+        } else {
+          editInfo.classList.add('d-none');
+          createInfo.classList.remove('d-none');
+          form.elements.client_uuid.value = makeUuid();
+        }
+        form.elements.condition.addEventListener('change', function () { updateReadingCondition(form); });
+        updateReadingCondition(form);
+      },
+      preConfirm: function () {
+        const form = document.getElementById('readingForm');
+        if (!form.reportValidity()) return false;
+        const data = Object.fromEntries(new FormData(form).entries());
+        if (!editing) {
+          if (!data.meter_id) { Swal.showValidationMessage('Pilih meter terlebih dahulu.'); return false; }
+          const m = Number(data.month), y = Number(data.year);
+          if (!Number.isInteger(m) || m < 1 || m > 12) { Swal.showValidationMessage('Bulan pemakaian tidak valid.'); return false; }
+          if (!Number.isInteger(y) || y < 2000 || y > 2200) { Swal.showValidationMessage('Tahun pemakaian tidak valid.'); return false; }
+        }
+        if (data.condition === 'normal') {
+          if (String(data.current_reading).trim() === '' || Number(data.current_reading) < 0) {
+            Swal.showValidationMessage('Angka meter sekarang wajib diisi dan tidak boleh negatif.');
+            return false;
+          }
+        }
+        if (data.condition === 'tidak_ada' && data.note.trim() === '') {
+          Swal.showValidationMessage('Alasan tidak ada pemakaian wajib diisi.');
+          return false;
+        }
+        return data;
+      }
+    }).then(function (result) {
+      if (!result.isConfirmed || !result.value) return;
+      const fields = Object.assign({}, result.value, { _csrf: csrf });
+      if (editing) {
+        fields.action = 'update-reading';
+        fields.reading_id = reading.id;
+        submitPost(fields);
+        return;
+      }
+      fields.action = 'create';
+      fields.client_uuid = fields.client_uuid || makeUuid();
+      if (!navigator.onLine && typeof window.catatmeterQueueReading === 'function') {
+        window.catatmeterQueueReading(fields).then(function () {
+          Swal.fire({ icon: 'info', title: 'Disimpan di perangkat', text: 'Pencatatan akan dikirim saat koneksi kembali.' });
+        }).catch(function (err) {
+          Swal.fire({ icon: 'error', title: 'Gagal menyimpan offline', text: err.message || String(err) });
+        });
+        return;
+      }
+      submitPost(fields);
+    });
+  }
+  const openBtn = document.getElementById('openReadingModal');
+  if (openBtn) openBtn.addEventListener('click', function () { openReadingModal(null); });
+  document.querySelectorAll('.btn-edit-reading').forEach(function (btn) {
+    btn.addEventListener('click', function (e) {
+      e.preventDefault();
+      const r = readings[btn.getAttribute('data-id')];
+      if (r) openReadingModal(r);
+    });
+  });
+  document.querySelectorAll('.btn-delete-reading').forEach(function (btn) {
+    btn.addEventListener('click', function (e) {
+      e.preventDefault();
+      const r = readings[btn.getAttribute('data-id')];
+      if (!r) return;
+      Swal.fire({
+        title: 'Hapus Pencatatan?',
+        html: 'Pencatatan <strong>' + r.code + ' · ' + r.period + '</strong> akan dihapus permanen. Pencatatan berikutnya pada meter yang sama akan dihitung ulang.',
+        icon: 'warning',
+        showCancelButton: true,
+        confirmButtonText: 'Ya, Hapus',
+        cancelButtonText: 'Batal',
+        confirmButtonColor: '#dc3545',
+        reverseButtons: true
+      }).then(function (result) {
+        if (result.isConfirmed) submitPost({ _csrf: csrf, action: 'delete-reading', reading_id: r.id });
+      });
+    });
+  });
+})();
+</script>
+JS;
+ });
+}
+private function importReadingsPage():void {
   if(isset($_GET['template'])){$this->downloadReadingTemplate();return;}
   $errors=[];$imported=max(0,(int)($_GET['imported']??0));
   if($_SERVER['REQUEST_METHOD']==='POST'){
@@ -203,8 +689,205 @@ final class AppController {
    $db->commit();return ['errors'=>[],'inserted'=>$inserted];
   }catch(\Throwable $e){if($db->inTransaction())$db->rollBack();return ['errors'=>[$e->getMessage()],'inserted'=>0];}
  }
- private function history():void {$db=DB::p();if($_SERVER['REQUEST_METHOD']==='POST'&&($_POST['action']??'')==='update-reading'){$id=(int)($_POST['reading_id']??0);$db->beginTransaction();try{$q=$db->prepare('SELECT r.*,m.initial_reading FROM meter_readings r JOIN meters m ON m.id=r.meter_id WHERE r.id=? FOR UPDATE');$q->execute([$id]);$old=$q->fetch();if(!$old)throw new \RuntimeException('Pencatatan tidak ditemukan.');$month=(int)$old['reading_month'];$year=(int)$old['reading_year'];$billYear=$month===12?$year+1:$year;$semester=($month===12||$month<=5)?1:2;$q=$db->prepare("SELECT COUNT(*) FROM semester_collective_bills WHERE year=? AND semester=? AND status='finalized'");$q->execute([$billYear,$semester]);if($q->fetchColumn())throw new \RuntimeException('Pencatatan tidak dapat diedit karena tagihan semester sudah difinalisasi.');$period=sprintf('%04d-%02d',$year,$month);$q=$db->prepare("SELECT current_reading FROM meter_readings WHERE meter_id=? AND id<>? AND (reading_year<? OR (reading_year=? AND reading_month<?)) ORDER BY reading_year DESC,reading_month DESC LIMIT 1");$q->execute([$old['meter_id'],$id,$year,$year,$month]);$prior=$q->fetchColumn();$previous=$prior===false?(float)$old['initial_reading']:(float)$prior;$condition=$_POST['condition']??'';$note=trim($_POST['note']??'');$current=(float)($_POST['current_reading']??$previous);$usage=0.0;$estimated=0;$refs=[];if($condition==='normal'){$usage=$current-$previous;if($usage<0)throw new \RuntimeException('Angka meter sekarang tidak boleh lebih kecil daripada angka sebelumnya.');}elseif($condition==='rusak'){$q=$db->prepare("SELECT id,usage_m3 FROM meter_readings WHERE meter_id=? AND id<>? AND condition_status='normal' AND is_estimated=0 AND (reading_year<? OR (reading_year=? AND reading_month<?)) ORDER BY reading_year DESC,reading_month DESC LIMIT 3");$q->execute([$old['meter_id'],$id,$year,$year,$month]);$refsRows=$q->fetchAll();if(!$refsRows)throw new \RuntimeException('Belum ada pencatatan normal untuk menghitung estimasi.');$refs=array_column($refsRows,'id');$usage=round(array_sum(array_column($refsRows,'usage_m3'))/count($refsRows),2);$estimated=1;$current=$previous;}elseif($condition==='tidak_ada'){$current=$previous;if($note==='')throw new \RuntimeException('Alasan tidak ada pemakaian wajib diisi.');}else throw new \RuntimeException('Kondisi meter tidak valid.');$recorded=$_POST['recorded_at']??$old['recorded_at'];$db->prepare('UPDATE meter_readings SET recorded_at=?,previous_reading=?,current_reading=?,usage_m3=?,condition_status=?,is_estimated=?,estimate_refs=?,note=? WHERE id=?')->execute([$recorded,$previous,$current,$usage,$condition,$estimated,json_encode($refs),$note,$id]);$after=['recorded_at'=>$recorded,'previous_reading'=>$previous,'current_reading'=>$current,'usage_m3'=>$usage,'condition'=>$condition,'is_estimated'=>$estimated,'note'=>$note];$db->prepare('INSERT INTO activity_logs(user_id,action,entity,entity_id,details) VALUES(?,?,?,?,?)')->execute([(int)Security::user()['id'],'reading.correct','meter_readings',$id,json_encode(['before'=>$old,'after'=>$after],JSON_UNESCAPED_UNICODE)]);$this->recalculateFutureReadings($db,(int)$old['meter_id'],$year,$month,$current);$db->commit();header('Location: ?page=history&saved=1');return;}catch(\Throwable $e){if($db->inTransaction())$db->rollBack();throw $e;}}
-$editing=null;if(isset($_GET['edit'])){$q=$db->prepare('SELECT r.*,m.code,m.name FROM meter_readings r JOIN meters m ON m.id=r.meter_id WHERE r.id=?');$q->execute([(int)$_GET['edit']]);$editing=$q->fetch();if(!$editing)throw new \RuntimeException('Pencatatan tidak ditemukan.');}$rows=$db->query('SELECT r.*,m.code,m.name,u.full_name FROM meter_readings r JOIN meters m ON m.id=r.meter_id JOIN users u ON u.id=r.recorded_by ORDER BY r.reading_year DESC,r.reading_month DESC,m.code')->fetchAll();$this->layout('Riwayat Pencatatan',function()use($rows,$editing){echo '<div class="page-heading"><div><h1>Riwayat Pencatatan</h1><p>Daftar pembacaan aktual dan estimasi meter.</p></div><a href="?page=readings" class="btn btn-primary">Catat meter</a></div>';if($editing){echo '<div class="panel mb-3"><h2>Edit pencatatan · '.Security::e($editing['code'].' · '.$this->month((int)$editing['reading_month']).' '.$editing['reading_year']).'</h2><form method="post" class="row g-3">'.$this->token().'<input type="hidden" name="action" value="update-reading"><input type="hidden" name="reading_id" value="'.(int)$editing['id'].'"><div class="col-md-3"><label>Tanggal pencatatan</label><input class="form-control" type="date" name="recorded_at" value="'.Security::e($editing['recorded_at']).'" required></div><div class="col-md-3"><label>Kondisi</label><select class="form-select" name="condition" id="editCondition"><option value="normal" '.($editing['condition_status']==='normal'?'selected':'').'>Normal</option><option value="rusak" '.($editing['condition_status']==='rusak'?'selected':'').'>Rusak · estimasi</option><option value="tidak_ada" '.($editing['condition_status']==='tidak_ada'?'selected':'').'>Tidak ada pemakaian</option></select></div><div class="col-md-3" id="editCurrentWrap"><label>Angka meter sekarang</label><input class="form-control" type="number" step="0.01" min="0" name="current_reading" value="'.Security::e($editing['current_reading']).'"></div><div class="col-md-12"><label>Keterangan / alasan</label><textarea class="form-control" name="note" rows="2">'.Security::e($editing['note']).'</textarea></div><div class="col-12"><button class="btn btn-primary">Simpan koreksi</button> <a class="btn btn-outline-secondary" href="?page=history">Batal</a></div></form><p class="muted small mt-2">Koreksi dicatat di activity log. Semester yang sudah difinalisasi terkunci.</p></div><script>$("#editCondition").on("change",function(){const normal=this.value==="normal";$("#editCurrentWrap").toggle(normal);$("#editCurrentWrap input").prop("required",normal)}).trigger("change");</script>';}if(!$rows){echo '<div class="panel"><p class="mb-3">Belum ada pencatatan meter tersimpan.</p><a href="?page=readings" class="btn btn-primary">Buat pencatatan pertama</a></div>';return;}echo $this->table(['Periode','Kode','Meter','Angka sebelumnya','Angka sekarang','Pemakaian','Kondisi','Petugas','Aksi'],array_map(fn($r)=>[$this->month((int)$r['reading_month']).' '.$r['reading_year'],$r['code'],$r['name'],number_format((float)$r['previous_reading'],2),number_format((float)$r['current_reading'],2),number_format((float)$r['usage_m3'],2).' m³',$r['is_estimated']?'Estimasi rusak':$r['condition_status'],$r['full_name'],'<a class="btn btn-sm btn-outline-primary" href="?page=history&edit='.$r['id'].'">Edit</a>'],$rows));});}private function recalculateFutureReadings(\PDO $db,int $meterId,int $year,int $month,float $lastCurrent):void {$q=$db->prepare("SELECT * FROM meter_readings WHERE meter_id=? AND (reading_year>? OR (reading_year=? AND reading_month>?)) ORDER BY reading_year,reading_month FOR UPDATE");$q->execute([$meterId,$year,$year,$month]);$future=$q->fetchAll();foreach($future as $row){$ry=(int)$row['reading_year'];$rm=(int)$row['reading_month'];$billYear=$rm===12?$ry+1:$ry;$semester=($rm===12||$rm<=5)?1:2;$lock=$db->prepare("SELECT COUNT(*) FROM semester_collective_bills WHERE year=? AND semester=? AND status='finalized'");$lock->execute([$billYear,$semester]);if($lock->fetchColumn())throw new \RuntimeException('Ada pencatatan lanjutan pada semester yang sudah difinalisasi; koreksi dibatalkan agar tagihan tetap terkunci.');$condition=$row['condition_status'];$previous=$lastCurrent;$current=(float)$row['current_reading'];$usage=(float)$row['usage_m3'];$estimated=(int)$row['is_estimated'];$refs=json_decode((string)$row['estimate_refs'],true)?:[];if($condition==='normal'){$usage=$current-$previous;if($usage<0)throw new \RuntimeException('Koreksi membuat angka periode berikutnya lebih kecil daripada angka sebelumnya; koreksi dibatalkan.');$estimated=0;$refs=[];}elseif($condition==='rusak'){$q=$db->prepare("SELECT id,usage_m3 FROM meter_readings WHERE meter_id=? AND condition_status='normal' AND is_estimated=0 AND (reading_year<? OR (reading_year=? AND reading_month<?)) ORDER BY reading_year DESC,reading_month DESC LIMIT 3");$q->execute([$meterId,$ry,$ry,$rm]);$normals=$q->fetchAll();if(!$normals)throw new \RuntimeException('Estimasi pencatatan lanjutan tidak memiliki referensi normal.');$usage=round(array_sum(array_column($normals,'usage_m3'))/count($normals),2);$refs=array_column($normals,'id');$estimated=1;$current=$previous;}elseif($condition==='tidak_ada'){$usage=0.0;$estimated=0;$refs=[];$current=$previous;}else{$lastCurrent=(float)$row['current_reading'];continue;}$db->prepare('UPDATE meter_readings SET previous_reading=?,current_reading=?,usage_m3=?,is_estimated=?,estimate_refs=? WHERE id=?')->execute([$previous,$current,$usage,$estimated,json_encode($refs),(int)$row['id']]);$db->prepare('INSERT INTO activity_logs(user_id,action,entity,entity_id,details) VALUES(?,?,?,?,?)')->execute([(int)Security::user()['id'],'reading.cascade_correction','meter_readings',(int)$row['id'],json_encode(['previous_reading'=>$previous,'current_reading'=>$current,'usage_m3'=>$usage,'is_estimated'=>$estimated],JSON_UNESCAPED_UNICODE)]);$lastCurrent=$current;}}private function bills():void {
+ private function history():void {
+ $db=DB::p();
+ if($_SERVER['REQUEST_METHOD']==='POST'){
+  $action=(string)($_POST['action']??'');
+  $id=(int)($_POST['reading_id']??0);
+  if($action==='delete-reading'){
+   Security::requireAdmin();
+   if($id<1)throw new \RuntimeException('Pencatatan tidak ditemukan.');
+   $db->beginTransaction();
+   try{
+    $q=$db->prepare('SELECT r.*,m.initial_reading,m.code,m.name FROM meter_readings r JOIN meters m ON m.id=r.meter_id WHERE r.id=? FOR UPDATE');$q->execute([$id]);$old=$q->fetch();
+    if(!$old)throw new \RuntimeException('Pencatatan tidak ditemukan.');
+    $month=(int)$old['reading_month'];$year=(int)$old['reading_year'];$billYear=$month===12?$year+1:$year;$semester=($month===12||$month<=5)?1:2;
+    $q=$db->prepare("SELECT COUNT(*) FROM semester_collective_bills WHERE year=? AND semester=? AND status='finalized'");$q->execute([$billYear,$semester]);
+    if($q->fetchColumn())throw new \RuntimeException('Pencatatan tidak dapat dihapus karena tagihan semester sudah difinalisasi.');
+    $q=$db->prepare("SELECT current_reading FROM meter_readings WHERE meter_id=? AND id<>? AND (reading_year<? OR (reading_year=? AND reading_month<?)) ORDER BY reading_year DESC,reading_month DESC LIMIT 1");$q->execute([$old['meter_id'],$id,$year,$year,$month]);$prior=$q->fetchColumn();
+    $lastCurrent=$prior===false?(float)$old['initial_reading']:(float)$prior;
+    $db->prepare('DELETE FROM meter_readings WHERE id=?')->execute([$id]);
+    $db->prepare('INSERT INTO activity_logs(user_id,action,entity,entity_id,details) VALUES(?,?,?,?,?)')->execute([(int)Security::user()['id'],'reading.delete','meter_readings',$id,json_encode(['meter_id'=>$old['meter_id'],'code'=>$old['code'],'name'=>$old['name'],'period'=>sprintf('%04d-%02d',$year,$month),'previous_reading'=>$old['previous_reading'],'current_reading'=>$old['current_reading'],'usage_m3'=>$old['usage_m3'],'condition_status'=>$old['condition_status']],JSON_UNESCAPED_UNICODE)]);
+    $this->recalculateFutureReadings($db,(int)$old['meter_id'],$year,$month,$lastCurrent);
+    $db->commit();header('Location: ?page=history&deleted=1');return;
+   }catch(\Throwable $e){if($db->inTransaction())$db->rollBack();throw $e;}
+  }
+  if($action==='update-reading'){
+   $db->beginTransaction();
+   try{
+    $q=$db->prepare('SELECT r.*,m.initial_reading,m.code,m.name FROM meter_readings r JOIN meters m ON m.id=r.meter_id WHERE r.id=? FOR UPDATE');$q->execute([$id]);$old=$q->fetch();
+    if(!$old)throw new \RuntimeException('Pencatatan tidak ditemukan.');
+    $month=(int)$old['reading_month'];$year=(int)$old['reading_year'];$billYear=$month===12?$year+1:$year;$semester=($month===12||$month<=5)?1:2;
+    $q=$db->prepare("SELECT COUNT(*) FROM semester_collective_bills WHERE year=? AND semester=? AND status='finalized'");$q->execute([$billYear,$semester]);
+    if($q->fetchColumn())throw new \RuntimeException('Pencatatan tidak dapat diedit karena tagihan semester sudah difinalisasi.');
+    $q=$db->prepare("SELECT current_reading FROM meter_readings WHERE meter_id=? AND id<>? AND (reading_year<? OR (reading_year=? AND reading_month<?)) ORDER BY reading_year DESC,reading_month DESC LIMIT 1");$q->execute([$old['meter_id'],$id,$year,$year,$month]);$prior=$q->fetchColumn();
+    $previous=$prior===false?(float)$old['initial_reading']:(float)$prior;
+    $condition=(string)($_POST['condition']??'');
+    if(!in_array($condition,['normal','rusak','tidak_ada'],true))throw new \RuntimeException('Kondisi meter tidak valid.');
+    $note=trim((string)($_POST['note']??''));
+    $recorded=trim((string)($_POST['recorded_at']??$old['recorded_at']));
+    $dt=\DateTimeImmutable::createFromFormat('!Y-m-d',$recorded);
+    if(!$dt||$dt->format('Y-m-d')!==$recorded)throw new \RuntimeException('Tanggal pencatatan tidak valid.');
+    $current=$previous;$usage=0.0;$estimated=0;$refs=[];
+    if($condition==='normal'){
+     $raw=str_replace(',','.',trim((string)($_POST['current_reading']??'')));
+     if($raw===''||!is_numeric($raw))throw new \RuntimeException('Angka meter sekarang wajib diisi.');
+     $current=(float)$raw;$usage=$current-$previous;
+     if($usage<0)throw new \RuntimeException('Angka meter sekarang tidak boleh lebih kecil daripada angka sebelumnya.');
+    }elseif($condition==='rusak'){
+     $q=$db->prepare("SELECT id,usage_m3 FROM meter_readings WHERE meter_id=? AND id<>? AND condition_status='normal' AND is_estimated=0 AND (reading_year<? OR (reading_year=? AND reading_month<?)) ORDER BY reading_year DESC,reading_month DESC LIMIT 3");$q->execute([$old['meter_id'],$id,$year,$year,$month]);$refsRows=$q->fetchAll();
+     if(!$refsRows)throw new \RuntimeException('Belum ada pencatatan normal untuk menghitung estimasi.');
+     $refs=array_column($refsRows,'id');$usage=round(array_sum(array_column($refsRows,'usage_m3'))/count($refsRows),2);$estimated=1;$current=$previous;
+    }elseif($condition==='tidak_ada'){
+     $current=$previous;
+     if($note==='')throw new \RuntimeException('Alasan tidak ada pemakaian wajib diisi.');
+    }
+    $db->prepare('UPDATE meter_readings SET recorded_at=?,previous_reading=?,current_reading=?,usage_m3=?,condition_status=?,is_estimated=?,estimate_refs=?,note=? WHERE id=?')->execute([$recorded,$previous,$current,$usage,$condition,$estimated,json_encode($refs),$note,$id]);
+    $after=['recorded_at'=>$recorded,'previous_reading'=>$previous,'current_reading'=>$current,'usage_m3'=>$usage,'condition'=>$condition,'is_estimated'=>$estimated,'note'=>$note];
+    $db->prepare('INSERT INTO activity_logs(user_id,action,entity,entity_id,details) VALUES(?,?,?,?,?)')->execute([(int)Security::user()['id'],'reading.correct','meter_readings',$id,json_encode(['before'=>$old,'after'=>$after],JSON_UNESCAPED_UNICODE)]);
+    $this->recalculateFutureReadings($db,(int)$old['meter_id'],$year,$month,$current);
+    $db->commit();header('Location: ?page=history&saved=1');return;
+   }catch(\Throwable $e){if($db->inTransaction())$db->rollBack();throw $e;}
+  }
+ }
+ $rows=$db->query('SELECT r.*,m.code,m.name,u.full_name FROM meter_readings r JOIN meters m ON m.id=r.meter_id JOIN users u ON u.id=r.recorded_by ORDER BY r.reading_year DESC,r.reading_month DESC,m.code')->fetchAll();
+ $readingData=[];
+ foreach($rows as $r){$readingData[(int)$r['id']]=['id'=>(int)$r['id'],'code'=>$r['code'],'name'=>$r['name'],'period'=>$this->month((int)$r['reading_month']).' '.$r['reading_year'],'recorded_at'=>$r['recorded_at'],'condition_status'=>$r['condition_status'],'current_reading'=>$r['current_reading'],'previous_reading'=>$r['previous_reading'],'note'=>(string)$r['note'],'is_estimated'=>(int)$r['is_estimated']];}
+ $isAdmin=(Security::user()['role']??'')==='administrator';
+ $this->layout('Riwayat Pencatatan',function()use($rows,$readingData,$isAdmin){
+  echo '<div class="page-heading"><div><h1>Riwayat Pencatatan</h1><p>Daftar pembacaan aktual dan estimasi meter. Koreksi dan penghapusan tercatat di activity log serta terkunci jika semester sudah difinalisasi.</p></div><div class="d-flex flex-wrap gap-2"><a href="?page=import" class="btn btn-outline-primary"><i class="bi bi-upload"></i> Import Pencatatan</a><a href="?page=readings" class="btn btn-primary"><i class="bi bi-pencil-square"></i> Catat meter</a></div></div>';
+  if(isset($_GET['saved']))echo '<div class="alert alert-success">Koreksi pencatatan berhasil disimpan.</div>';
+  if(isset($_GET['deleted']))echo '<div class="alert alert-success">Pencatatan berhasil dihapus.</div>';
+  if(!$rows){
+   echo '<div class="panel"><p class="mb-3">Belum ada pencatatan meter tersimpan.</p><a href="?page=readings" class="btn btn-primary">Buat pencatatan pertama</a></div>';return;
+  }
+  $tableRows=[];
+  foreach($rows as $r){
+   $cond=$r['is_estimated']?'Estimasi rusak':match($r['condition_status']){'normal'=>'Normal','rusak'=>'Rusak','tidak_ada'=>'Tidak ada pemakaian','penggantian'=>'Penggantian',default=>(string)$r['condition_status']};
+   $actions='<a href="#" class="btn btn-sm btn-outline-primary me-1 btn-edit-reading" data-id="'.(int)$r['id'].'"><i class="bi bi-pencil"></i> Edit</a>';
+   if($isAdmin)$actions.='<a href="#" class="btn btn-sm btn-outline-danger btn-delete-reading" data-id="'.(int)$r['id'].'"><i class="bi bi-trash"></i> Hapus</a>';
+   $tableRows[]=[$this->month((int)$r['reading_month']).' '.$r['reading_year'],$r['code'],$r['name'],number_format((float)$r['previous_reading'],2),number_format((float)$r['current_reading'],2),number_format((float)$r['usage_m3'],2).' m³',$cond,$r['full_name'],$actions];
+  }
+  echo '<div class="panel">'.$this->table(['Periode','Kode','Meter','Angka sebelumnya','Angka sekarang','Pemakaian','Kondisi','Petugas','Aksi'],$tableRows).'</div>';
+  echo '<template id="readingFormTpl"><form id="readingForm" class="text-start"><div class="reading-info mb-3"><div class="fw-semibold" id="readingInfoMeter"></div><div class="small text-muted" id="readingInfoPeriod"></div></div><div class="row g-3"><div class="col-md-6"><label class="form-label">Tanggal pencatatan</label><input class="form-control" type="date" name="recorded_at" required></div><div class="col-md-6"><label class="form-label">Kondisi</label><select class="form-select" name="condition" id="readingCondition"><option value="normal">Normal</option><option value="rusak">Rusak · estimasi</option><option value="tidak_ada">Tidak ada pemakaian</option></select></div><div class="col-md-6" id="readingCurrentWrap"><label class="form-label">Angka meter sekarang</label><input class="form-control" type="number" step="0.01" min="0" name="current_reading"><div class="form-text">Angka sebelumnya: <span id="readingPrev"></span></div></div><div class="col-12"><label class="form-label">Keterangan / alasan</label><textarea class="form-control" name="note" rows="2"></textarea><div class="form-text" id="readingConditionHelp"></div></div></div></form></template>';
+  echo '<script>window.readingData='.json_encode($readingData,JSON_UNESCAPED_UNICODE|JSON_HEX_TAG|JSON_HEX_APOS|JSON_HEX_AMP|JSON_HEX_QUOT).';</script>';
+  echo <<<'JS'
+<script>
+(function () {
+  const csrf = document.querySelector('meta[name="csrf-token"]').content;
+  const readings = window.readingData || {};
+  const formHtml = document.getElementById('readingFormTpl').innerHTML;
+  function submitPost(fields) {
+    const form = document.createElement('form');
+    form.method = 'post';
+    form.action = '?page=history';
+    form.style.display = 'none';
+    Object.keys(fields).forEach(function (key) {
+      const input = document.createElement('input');
+      input.type = 'hidden'; input.name = key; input.value = fields[key];
+      form.appendChild(input);
+    });
+    document.body.appendChild(form);
+    form.submit();
+  }
+  function updateReadingCondition(form) {
+    const cond = form.elements.condition.value;
+    const wrap = document.getElementById('readingCurrentWrap');
+    const help = document.getElementById('readingConditionHelp');
+    const input = form.elements.current_reading;
+    if (cond === 'normal') {
+      wrap.classList.remove('d-none');
+      input.required = true;
+      help.textContent = 'Pemakaian dihitung dari selisih angka sekarang dengan angka sebelumnya.';
+    } else if (cond === 'rusak') {
+      wrap.classList.add('d-none');
+      input.required = false;
+      help.textContent = 'Pemakaian diestimasi dari rata-rata 3 pemakaian normal terakhir. Angka sekarang mengikuti angka sebelumnya.';
+    } else {
+      wrap.classList.add('d-none');
+      input.required = false;
+      help.textContent = 'Pemakaian 0 m³. Tuliskan alasan pada keterangan.';
+    }
+  }
+  function openReadingModal(reading) {
+    Swal.fire({
+      title: 'Edit Pencatatan',
+      html: formHtml,
+      width: 680,
+      showCancelButton: true,
+      confirmButtonText: 'Simpan Koreksi',
+      cancelButtonText: 'Batal',
+      confirmButtonColor: '#1455c0',
+      focusConfirm: false,
+      didOpen: function () {
+        const form = document.getElementById('readingForm');
+        document.getElementById('readingInfoMeter').textContent = reading.code + ' · ' + reading.name;
+        document.getElementById('readingInfoPeriod').textContent = 'Periode ' + reading.period;
+        document.getElementById('readingPrev').textContent = Number(reading.previous_reading).toLocaleString('id-ID', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        form.elements.recorded_at.value = reading.recorded_at || '';
+        form.elements.condition.value = (reading.condition_status === 'rusak' || reading.condition_status === 'tidak_ada') ? reading.condition_status : 'normal';
+        form.elements.current_reading.value = reading.current_reading !== null && reading.current_reading !== undefined ? reading.current_reading : '';
+        form.elements.note.value = reading.note || '';
+        form.elements.condition.addEventListener('change', function () { updateReadingCondition(form); });
+        updateReadingCondition(form);
+      },
+      preConfirm: function () {
+        const form = document.getElementById('readingForm');
+        if (!form.reportValidity()) return false;
+        const data = Object.fromEntries(new FormData(form).entries());
+        if (data.condition === 'normal') {
+          if (String(data.current_reading).trim() === '' || Number(data.current_reading) < 0) {
+            Swal.showValidationMessage('Angka meter sekarang wajib diisi dan tidak boleh negatif.');
+            return false;
+          }
+        }
+        if (data.condition === 'tidak_ada' && data.note.trim() === '') {
+          Swal.showValidationMessage('Alasan tidak ada pemakaian wajib diisi.');
+          return false;
+        }
+        return data;
+      }
+    }).then(function (result) {
+      if (!result.isConfirmed || !result.value) return;
+      submitPost(Object.assign({}, result.value, {
+        _csrf: csrf,
+        action: 'update-reading',
+        reading_id: reading.id
+      }));
+    });
+  }
+  document.querySelectorAll('.btn-edit-reading').forEach(function (btn) {
+    btn.addEventListener('click', function (e) {
+      e.preventDefault();
+      const r = readings[btn.getAttribute('data-id')];
+      if (r) openReadingModal(r);
+    });
+  });
+  document.querySelectorAll('.btn-delete-reading').forEach(function (btn) {
+    btn.addEventListener('click', function (e) {
+      e.preventDefault();
+      const r = readings[btn.getAttribute('data-id')];
+      if (!r) return;
+      Swal.fire({
+        title: 'Hapus Pencatatan?',
+        html: 'Pencatatan <strong>' + r.code + ' · ' + r.period + '</strong> akan dihapus permanen. Pencatatan berikutnya pada meter yang sama akan dihitung ulang.',
+        icon: 'warning',
+        showCancelButton: true,
+        confirmButtonText: 'Ya, Hapus',
+        cancelButtonText: 'Batal',
+        confirmButtonColor: '#dc3545',
+        reverseButtons: true
+      }).then(function (result) {
+        if (result.isConfirmed) submitPost({ _csrf: csrf, action: 'delete-reading', reading_id: r.id });
+      });
+    });
+  });
+})();
+</script>
+JS;
+ });
+}
+private function recalculateFutureReadings(\PDO $db,int $meterId,int $year,int $month,float $lastCurrent):void {$q=$db->prepare("SELECT * FROM meter_readings WHERE meter_id=? AND (reading_year>? OR (reading_year=? AND reading_month>?)) ORDER BY reading_year,reading_month FOR UPDATE");$q->execute([$meterId,$year,$year,$month]);$future=$q->fetchAll();foreach($future as $row){$ry=(int)$row['reading_year'];$rm=(int)$row['reading_month'];$billYear=$rm===12?$ry+1:$ry;$semester=($rm===12||$rm<=5)?1:2;$lock=$db->prepare("SELECT COUNT(*) FROM semester_collective_bills WHERE year=? AND semester=? AND status='finalized'");$lock->execute([$billYear,$semester]);if($lock->fetchColumn())throw new \RuntimeException('Ada pencatatan lanjutan pada semester yang sudah difinalisasi; koreksi dibatalkan agar tagihan tetap terkunci.');$condition=$row['condition_status'];$previous=$lastCurrent;$current=(float)$row['current_reading'];$usage=(float)$row['usage_m3'];$estimated=(int)$row['is_estimated'];$refs=json_decode((string)$row['estimate_refs'],true)?:[];if($condition==='normal'){$usage=$current-$previous;if($usage<0)throw new \RuntimeException('Koreksi membuat angka periode berikutnya lebih kecil daripada angka sebelumnya; koreksi dibatalkan.');$estimated=0;$refs=[];}elseif($condition==='rusak'){$q=$db->prepare("SELECT id,usage_m3 FROM meter_readings WHERE meter_id=? AND condition_status='normal' AND is_estimated=0 AND (reading_year<? OR (reading_year=? AND reading_month<?)) ORDER BY reading_year DESC,reading_month DESC LIMIT 3");$q->execute([$meterId,$ry,$ry,$rm]);$normals=$q->fetchAll();if(!$normals)throw new \RuntimeException('Estimasi pencatatan lanjutan tidak memiliki referensi normal.');$usage=round(array_sum(array_column($normals,'usage_m3'))/count($normals),2);$refs=array_column($normals,'id');$estimated=1;$current=$previous;}elseif($condition==='tidak_ada'){$usage=0.0;$estimated=0;$refs=[];$current=$previous;}else{$lastCurrent=(float)$row['current_reading'];continue;}$db->prepare('UPDATE meter_readings SET previous_reading=?,current_reading=?,usage_m3=?,is_estimated=?,estimate_refs=? WHERE id=?')->execute([$previous,$current,$usage,$estimated,json_encode($refs),(int)$row['id']]);$db->prepare('INSERT INTO activity_logs(user_id,action,entity,entity_id,details) VALUES(?,?,?,?,?)')->execute([(int)Security::user()['id'],'reading.cascade_correction','meter_readings',(int)$row['id'],json_encode(['previous_reading'=>$previous,'current_reading'=>$current,'usage_m3'=>$usage,'is_estimated'=>$estimated],JSON_UNESCAPED_UNICODE)]);$lastCurrent=$current;}}private function bills():void {
  $year=(int)($_GET['year']??date('Y'));$sem=(int)($_GET['semester']??(date('n')<=6?1:2));if(!in_array($sem,[1,2],true))$sem=1;
  $months=$this->periods($year,$sem);$rows=$this->billRows($year,$sem);$db=DB::p();
  if($_SERVER['REQUEST_METHOD']==='POST'){Security::requireAdmin();if(($_POST['action']??'finalize')==='unfinalize')$this->unfinalize($year,$sem);else $this->finalize($year,$sem);header('Location: ?page=bills&year='.$year.'&semester='.$sem);return;}
@@ -791,7 +1474,7 @@ private function paidAmount(\PDO $db,int $year,int $sem):float {
 }
 private function billRows(int $year,int $sem):array {$db=DB::p();$meters=$db->query('SELECT id,code,name,size_inch,tariff_tda FROM meters ORDER BY code')->fetchAll();$periods=$this->periods($year,$sem);$out=[];foreach($meters as $m){$ph=implode(',',array_fill(0,count($periods),'?'));$q=$db->prepare("SELECT CONCAT(reading_year,'-',LPAD(reading_month,2,'0')) period,usage_m3,tariff_tda,factor_percent,contribution_percent FROM meter_readings WHERE meter_id=? AND CONCAT(reading_year,'-',LPAD(reading_month,2,'0')) IN ($ph)");$q->execute(array_merge([$m['id']],$periods));$values=[];$rate=(float)$m['tariff_tda'];$bill=0.0;foreach($q as $x){$values[$x['period']]=(float)$x['usage_m3'];$rate=(float)$x['tariff_tda'];$bill+=(float)$x['usage_m3']*((float)$x['factor_percent']/100)*$rate*((float)$x['contribution_percent']/100);}$total=array_sum($values);$out[]=['id'=>$m['id'],'code'=>$m['code'],'name'=>$m['name'],'size_inch'=>$m['size_inch'],'months'=>$values,'usage'=>$total,'rate'=>$rate,'bill'=>$bill];}return $out;}private function periods(int $year,int $sem):array {$start=$sem===1?new \DateTimeImmutable(($year-1).'-12-01'):new \DateTimeImmutable($year.'-06-01');$out=[];for($i=0;$i<6;$i++)$out[]=$start->modify('+'.$i.' month')->format('Y-m');return $out;}
  private function month(int $n):string {return ['','Januari','Februari','Maret','April','Mei','Juni','Juli','Agustus','September','Oktober','November','Desember'][$n]??'';}
- private function table(array $heads,array $rows):string {$h='<div class="table-responsive"><table class="table data-table table-hover align-middle"><thead><tr>';foreach($heads as $v)$h.='<th>'.Security::e($v).'</th>';$h.='</tr></thead><tbody>';foreach($rows as $r){$h.='<tr>';foreach($r as $v)$h.='<td>'.(str_contains((string)$v,'<a ')?$v:Security::e($v)).'</td>';$h.='</tr>';}$h.='</tbody></table></div>';return $h;}
+ private function table(array $heads,array $rows):string {$h='<div class="table-responsive"><table class="table data-table table-hover align-middle"><thead><tr>';foreach($heads as $v)$h.='<th>'.Security::e($v).'</th>';$h.='</tr></thead><tbody>';foreach($rows as $r){$h.='<tr>';foreach($r as $v)$h.='<td>'.(str_contains((string)$v,'<a ')||str_contains((string)$v,'<span ')||str_contains((string)$v,'<button ')?$v:Security::e($v)).'</td>';$h.='</tr>';}$h.='</tbody></table></div>';return $h;}
  private function token():string{return '<input type="hidden" name="_csrf" value="'.Security::e(Security::csrf()).'">';}
  private function error(string $message):void {$this->layout('Terjadi kesalahan',function()use($message){echo '<div class="alert alert-danger">'.Security::e($message).'</div><a href="javascript:history.back()" class="btn btn-outline-primary">Kembali</a>';});}
  private function layout(string $title,callable $body):void {$user=Security::user();?><!doctype html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#1455c0"><meta name="csrf-token" content="<?= Security::e(Security::csrf()) ?>"><title><?= Security::e($title) ?> · PENCATAT METER AIR</title><link rel="manifest" href="manifest.json"><link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet"><link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet"><link href="https://cdn.datatables.net/2.1.8/css/dataTables.bootstrap5.min.css" rel="stylesheet"><link href="assets/app.css" rel="stylesheet"><script src="https://code.jquery.com/jquery-3.7.1.min.js"></script><script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script><script src="https://cdn.datatables.net/2.1.8/js/dataTables.min.js"></script><script src="https://cdn.datatables.net/2.1.8/js/dataTables.bootstrap5.min.js"></script><script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script><script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script></head><body><?php if($user):?><aside class="sidebar"><a class="brand" href="?">💧 <span>Meter Air</span></a><div class="nav-caption">MENU UTAMA</div><?php foreach(['dashboard'=>'Dashboard','meters'=>'Master Meter Air','readings'=>'Pencatatan Bulanan','import'=>'Import Pencatatan','history'=>'Riwayat Pencatatan','bills'=>'Tagihan Semester','payments'=>'Pembayaran','reports'=>'Laporan','tariffs'=>'Pengaturan Tarif'] as $route=>$label):?><a class="nav-link <?= ($_GET['page']??'dashboard')===$route?'active':'' ?>" href="?page=<?= $route ?>"><i class="bi <?= ['dashboard'=>'bi-grid','meters'=>'bi-speedometer2','readings'=>'bi-pencil-square','import'=>'bi-upload','history'=>'bi-clock-history','bills'=>'bi-receipt','payments'=>'bi-cash-coin','reports'=>'bi-file-earmark-bar-graph','tariffs'=>'bi-sliders'][$route] ?>"></i><span><?= $label ?></span></a><?php endforeach?><?php if($user['role']==='administrator'):?><a class="nav-link" href="?page=users"><i class="bi bi-people"></i><span>Manajemen Pengguna</span></a><?php endif?><a class="nav-link mt-auto" href="?page=logout"><i class="bi bi-box-arrow-right"></i><span>Logout</span></a></aside><main class="main"><header class="topbar"><button class="btn btn-light d-lg-none" id="menuToggle"><i class="bi bi-list"></i></button><span class="online-state" id="netState">● Online</span><span class="ms-auto"><?= Security::e($user['full_name']) ?> <small class="muted">· <?= Security::e($user['role']) ?></small></span></header><section class="content"><?php $body();?></section><footer class="app-footer"><span>&copy; <?= date('Y') ?> <?= Security::e(defined('APP_NAME')?APP_NAME:'PENCATAT METER AIR') ?></span><span>Versi <?= Security::e(defined('APP_VERSION')?APP_VERSION:'1.0.0') ?></span></footer></main><?php else:?><main class="login-page"><?php $body();?></main><?php endif?><script>$(function(){$('.data-table').DataTable({pageLength:25,language:{search:'Cari:',lengthMenu:'Tampilkan _MENU_',info:'_START_–_END_ dari _TOTAL_',zeroRecords:'Data tidak ditemukan',paginate:{first:'Awal',last:'Akhir',next:'Berikutnya',previous:'Sebelumnya'}}})});$('#menuToggle').on('click',()=>document.body.classList.toggle('nav-open'));function net(){let e=document.getElementById('netState');if(e)e.innerHTML=navigator.onLine?'● Online':'● Offline';}window.addEventListener('online',net);window.addEventListener('offline',net);net();if('serviceWorker'in navigator)navigator.serviceWorker.register('service-worker.js');</script><script src="assets/app.js"></script></body></html><?php }
