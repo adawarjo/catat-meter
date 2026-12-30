@@ -26,15 +26,34 @@ Akun administrator dibuat saat instalasi; tidak ada kredensial default yang dita
 - Kode meter dibuat otomatis: `WM` untuk Watermeter atau `FM` untuk Flowmeter, diikuti ukuran dua digit dan nomor urut per jenis/ukuran (contoh `WM08-01`, `FM06-01`). Ukuran 1/2 inci memakai kode ukuran `05`.
 - Kondisi rusak merata-ratakan sampai tiga pemakaian normal paling baru sebelum bulan tersebut, mengabaikan estimasi dan tidak memajukan angka aktual.
 - Semester 1 terdiri dari Desember tahun sebelumnya–Mei; semester 2 Juni–November.
-- Tagihan dihitung `total m³ × 80% × tarif TDA × 15%`. Tarif TDA dibekukan di setiap pembacaan; finalisasi menyimpan rekap dan tarif snapshot.
+- Tagihan dihitung `total m³ × 80% × tarif TDA × 15%`. Tarif TDA dibekukan di setiap pembacaan; finalisasi menyimpan snapshot tagihan gabungan semester.
 - Tarif TDA diatur melalui menu **Pengaturan Tarif**, bukan pada Master Meter Air.
-- Pembayaran di menu **Pembayaran** dikumpulkan untuk seluruh Watermeter (`WM`) dan Flowmeter (`FM`) dalam satu semester; pemakaian ditampilkan dalam m³ per meter dan total semester. Pembayaran parsial dialokasikan otomatis ke tagihan meter yang masih memiliki saldo; nomor bukti tersimpan satu kali untuk transaksi kolektif.
+- Seluruh tagihan Watermeter (`WM`) dan Flowmeter (`FM`) dalam satu semester digabung menjadi **satu tagihan gabungan** pada tabel `semester_collective_bills` dengan kunci unik `(year, semester)`. Tagihan dan pembayaran **tiap semester terpisah dan tidak digabung** dengan semester lain. Menu **Tagihan Semester** menampilkan total pemakaian dan total tagihan gabungan, dengan rincian pemakaian per meter.
+- Pembayaran di menu **Pembayaran** dicatat satu kali untuk total tagihan gabungan seluruh Watermeter dan Flowmeter dalam satu semester terpilih. Pembayaran parsial mengurangi saldo tagihan gabungan semester tersebut; nomor bukti unik tersimpan satu kali untuk transaksi tersebut. Rincian pemakaian tetap ditampilkan dalam m³ per meter dan total semester.
+- Setiap pembayaran otomatis mendapat nomor invoice (`INV-TAHUN-Sn-URUT`, contoh `INV-2026-S1-0001`) yang tersimpan di `payment_batches.invoice_no`. Invoice dapat dibuka dari tabel pembayaran (`?page=invoice&id=...`), dicetak, atau diunduh sebagai PDF (memerlukan Dompdf). Invoice dibatalkan tetap dapat dilihat dengan status **DIBATALKAN**.
 - Status finalisasi tampil pada rekap semester. Administrator dapat membatalkan finalisasi selama belum ada pembayaran; setelah pembayaran tercatat, unfinalisasi dikunci agar saldo tetap konsisten.
 - Pencatatan offline disimpan di IndexedDB dan dikirim ulang ketika koneksi pulih. UUID unik dan keunikan periode mencegah pengiriman retry menduplikasi data.
 
+## Import pencatatan bulanan
+
+Menu **Import Pencatatan** menerima file CSV (pemisah koma atau titik koma, ukuran maksimal 2 MB, maksimal 5.000 baris) dengan kolom header berikut:
+
+| Kolom | Wajib | Keterangan |
+|---|---|---|
+| `kode_meter` | Ya | Kode meter yang terdaftar, contoh `WM02-01`. |
+| `bulan` | Ya | Angka `1`–`12` atau nama bulan Indonesia (Januari–Desember). |
+| `tahun` | Ya | Empat digit tahun, contoh `2026`. |
+| `tanggal_pencatatan` | Ya | Tanggal pembacaan, format `YYYY-MM-DD`. |
+| `kondisi` | Ya | `normal`, `rusak`, atau `tidak_ada`. |
+| `angka_meter` | Ya untuk `normal` | Angka meter sekarang; diabaikan untuk `rusak` dan `tidak_ada`. |
+| `keterangan` | Ya untuk `tidak_ada` | Alasan tidak ada pemakaian; opsional untuk kondisi lain. |
+| `client_uuid` | Tidak | UUID unik opsional untuk mencegah duplikasi. |
+
+Contoh file format tersedia di `database/template_pencatatan.csv` dan dapat diunduh dari menu Import. Hapus baris contoh sebelum mengunggah data asli. Baris diproses berurutan per meter dan periode sehingga estimasi `rusak` dapat memakai hasil normal pada file yang sama. Import bersifat atomik: jika ada satu baris galat, seluruh file dibatalkan dan daftar kesalahan ditampilkan.
+
 ## Modul yang tersedia
 
-Dashboard, master meter, pencatatan bulanan, riwayat, rekap/tagihan semester, pembayaran parsial/penuh, pengaturan tarif, pengguna, laporan HTML/print/PDF. Master meter dan tarif/pengguna/tagihan/pembayaran dikelola administrator; petugas dapat melihat meter dan membuat catatan.
+Dashboard, master meter, pencatatan bulanan, import pencatatan CSV, riwayat, rekap/tagihan gabungan semester, pembayaran tagihan gabungan parsial/penuh beserta invoice cetak/PDF, pengaturan tarif, pengguna, laporan HTML/print/PDF. Master meter dan tarif/pengguna/tagihan/pembayaran dikelola administrator; petugas dapat melihat meter dan membuat catatan.
 
 PDF memakai Dompdf melalui Composer. Untuk menjalankan secara lokal gunakan Laragon/XAMPP dengan Apache dan MySQL aktif. Browser mendukung Bootstrap, DataTables, Chart.js, SweetAlert2, dan Bootstrap Icons dari CDN; PWA menyimpan aset aplikasi inti lokal.
 
@@ -54,4 +73,3 @@ Setelah membuat admin dan mengimpor data demo:
 ## Catatan cakupan
 
 Skema sudah menyediakan riwayat perbaikan dan penggantian meter. UI pencatatan penggantian fisik, filter lanjutan laporan/dashboard, detail rincian bill_details, dan perizinan berbasis policy terperinci belum menjadi menu operasional di rilis ini. Gunakan kondisi normal/rusak/tidak ada pemakaian untuk pencatatan yang didukung antarmuka.
-

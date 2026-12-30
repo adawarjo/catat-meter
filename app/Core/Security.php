@@ -9,4 +9,3 @@ final class Security {
  public static function requireAdmin():void { self::requireLogin(); if((self::user()['role']??'')!=='administrator') {http_response_code(403); throw new \RuntimeException('Akses hanya untuk administrator.');} }
  public static function e(mixed $s):string { return htmlspecialchars((string)$s,ENT_QUOTES,'UTF-8'); }
 }
-

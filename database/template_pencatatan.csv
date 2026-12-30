@@ -1,0 +1,4 @@
+kode_meter,bulan,tahun,tanggal_pencatatan,kondisi,angka_meter,keterangan,client_uuid
+WM02-01,1,2026,2026-02-01,normal,115,Contoh baris normal - hapus sebelum import,
+WM02-01,2,2026,2026-03-01,rusak,,Contoh estimasi rusak - hapus sebelum import,
+WM02-01,3,2026,2026-04-01,tidak_ada,,Tidak ada pemakaian - hapus sebelum import,

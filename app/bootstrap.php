@@ -7,4 +7,3 @@ require __DIR__.'/config.php';
 \App\Core\DB::configure(DB_DSN, DB_USER, DB_PASS);
 \App\Core\Migrator::ensureReadingTariffSnapshots();
 \App\Core\Security::boot();
-

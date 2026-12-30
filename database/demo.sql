@@ -10,4 +10,3 @@ INSERT INTO meter_readings(meter_id,reading_month,reading_year,recorded_at,previ
 (1,4,2026,'2026-05-01',148,160,12,'normal',0,'[]',3900,1,'Contoh normal'),
 (1,5,2026,'2026-06-01',160,180,20,'normal',0,'[]',3900,1,'Contoh normal');
 -- Total 100 m3 x 80% x Rp3.900 x 15% = Rp46.800.
-

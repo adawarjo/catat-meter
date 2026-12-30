@@ -1,4 +1,4 @@
-const CACHE='catatmeter-v1';
+﻿const CACHE='catatmeter-v1';
 const CORE=['./offline.html','./manifest.json','./assets/app.css','./assets/app.js','./assets/icon.svg'];
 self.addEventListener('install',e=>e.waitUntil(caches.open(CACHE).then(c=>c.addAll(CORE))));
 self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));
