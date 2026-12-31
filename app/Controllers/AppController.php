@@ -3,20 +3,32 @@ namespace App\Controllers;
 use App\Core\{DB,Security};
 use PDO;
 final class AppController {
- public function dispatch():void { $page=$_GET['page']??'dashboard'; if($page==='login'){$this->login();return;} if($page==='logout'){session_destroy();header('Location: ?page=login');return;} Security::requireLogin();try{if($page==='sync'){$this->sync();return;}if($_SERVER['REQUEST_METHOD']==='POST')Security::check();switch($page){case 'dashboard':$this->dashboard();break;case 'meters':$this->meters();break;case 'readings':$this->readings();break;case 'import':$this->importReadingsPage();break;case 'history':$this->history();break;case 'bills':$this->bills();break;case 'payments':$this->payments();break;case 'invoice':$this->invoice();break;case 'tariffs':$this->tariffs();break;case 'users':Security::requireAdmin();$this->users();break;case 'reports':$this->reports();break;default:$this->dashboard();}}catch(\Throwable $e){$this->error($e->getMessage());}}
+ public function dispatch():void { $page=$_GET['page']??'dashboard'; if($page==='login'){$this->login();return;} if($page==='forgot-password'){$this->forgotPassword();return;} if($page==='logout'){session_destroy();header('Location: ?page=login');return;} Security::requireLogin();try{if($page==='sync'){$this->sync();return;}if($_SERVER['REQUEST_METHOD']==='POST')Security::check();switch($page){case 'dashboard':$this->dashboard();break;case 'meters':$this->meters();break;case 'readings':$this->readings();break;case 'import':$this->importReadingsPage();break;case 'history':$this->history();break;case 'bills':$this->bills();break;case 'payments':$this->payments();break;case 'invoice':$this->invoice();break;case 'tariffs':$this->tariffs();break;case 'users':Security::requireAdmin();$this->users();break;case 'reports':$this->reports();break;default:$this->dashboard();}}catch(\Throwable $e){$this->error($e->getMessage());}}
  private function login():void {
   $err='';
   if($_SERVER['REQUEST_METHOD']==='POST'){
    Security::check();
+   $answer=(int)($_POST['captcha_answer']??-1);
+   $expected=(int)($_SESSION['login_captcha_answer']??-2);
+   unset($_SESSION['login_captcha_answer']);
+   if($answer!==$expected){$err='Jawaban verifikasi penjumlahan salah.';}
+   else {
    $q=DB::p()->prepare('SELECT * FROM users WHERE username=? AND active=1');
    $q->execute([trim($_POST['username']??'')]); $u=$q->fetch();
-   if($u&&password_verify((string)($_POST['password']??''),$u['password_hash'])){session_regenerate_id(true);$_SESSION['uid']=(int)$u['id'];$_SESSION['user']=$u;$_SESSION['last']=time();header('Location: ?');return;}
+   if($u&&password_verify((string)($_POST['password']??''),$u['password_hash'])){session_regenerate_id(true);$_SESSION['uid']=(int)$u['id'];$_SESSION['user']=$u;$_SESSION['last']=time();if(!empty($_POST['remember_login'])){$p=session_get_cookie_params();setcookie(session_name(),session_id(),['expires'=>time()+30*86400,'path'=>$p['path'],'domain'=>$p['domain'],'secure'=>$p['secure'],'httponly'=>$p['httponly'],'samesite'=>$p['samesite']??'Lax']);}header('Location: ?');return;}
    $err='Username atau password salah.';
+   }
   }
-  $this->layout('Login', function() use ($err) { ?>
+  $captchaA=random_int(1,20);$captchaB=random_int(1,20);$_SESSION['login_captcha_answer']=$captchaA+$captchaB;
+  $this->layout('Login', function() use ($err,$captchaA,$captchaB) { ?>
    <div class="login-card"><h1>PENCATAT METER AIR</h1><p>Masuk untuk melanjutkan</p>
    <?php if($err): ?><div class="alert alert-danger"><?= Security::e($err) ?></div><?php endif; ?>
-   <form method="post"><?= $this->token() ?><label>Username</label><input class="form-control mb-3" name="username" autocomplete="username" required autofocus><label>Password</label><input class="form-control mb-4" type="password" name="password" autocomplete="current-password" required><button class="btn btn-primary w-100">Masuk</button></form></div>
+   <form method="post" id="loginForm"><?= $this->token() ?><label>Username</label><input class="form-control mb-3" id="loginUsername" name="username" autocomplete="username" required autofocus><label>Password</label><input class="form-control mb-3" type="password" name="password" autocomplete="current-password" required><div class="form-check mb-3"><input class="form-check-input" type="checkbox" id="rememberLogin" name="remember_login" value="1"><label class="form-check-label" for="rememberLogin">Simpan login di perangkat ini</label></div><label for="captchaAnswer">Verifikasi: <?= $captchaA ?> + <?= $captchaB ?> = ?</label><input class="form-control mb-4" id="captchaAnswer" name="captcha_answer" type="number" inputmode="numeric" required><button class="btn btn-primary w-100">Masuk</button><div class="text-center mt-3"><a href="?page=forgot-password">Lupa password?</a></div></form><script>try{const u=document.getElementById('loginUsername'),c=document.getElementById('rememberLogin'),saved=localStorage.getItem('catatmeter_saved_username');if(saved){u.value=saved;c.checked=true}document.getElementById('loginForm').addEventListener('submit',()=>{if(c.checked)localStorage.setItem('catatmeter_saved_username',u.value.trim());else localStorage.removeItem('catatmeter_saved_username')})}catch(e){}</script></div>
+  <?php });
+ }
+ private function forgotPassword():void {
+  $this->layout('Lupa Password',function(){ ?>
+   <div class="login-card"><h1>Lupa password?</h1><p>Reset password akun dilakukan oleh administrator.</p><div class="alert alert-info">Silakan hubungi administrator aplikasi untuk meminta reset password. Administrator dapat mengubah password melalui menu <strong>Manajemen Pengguna</strong>.</div><a class="btn btn-primary w-100" href="?page=login">Kembali ke login</a></div>
   <?php });
  }
   private function dashboard():void {
