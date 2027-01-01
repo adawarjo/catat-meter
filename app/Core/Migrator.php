@@ -7,6 +7,7 @@ final class Migrator
     public static function ensureReadingTariffSnapshots(): void
     {
         $db = DB::p();
+        $db->exec("CREATE TABLE IF NOT EXISTS user_menu_permissions (user_id BIGINT UNSIGNED NOT NULL, menu_key VARCHAR(40) NOT NULL, allowed TINYINT(1) NOT NULL DEFAULT 1, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, PRIMARY KEY(user_id,menu_key), FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE) ENGINE=InnoDB");
         $columns = $db->query('SHOW COLUMNS FROM meter_readings')->fetchAll(\PDO::FETCH_COLUMN);
         if (!in_array('factor_percent', $columns, true)) {
             $db->exec('ALTER TABLE meter_readings ADD factor_percent DECIMAL(5,2) NOT NULL DEFAULT 80 AFTER tariff_tda');
