@@ -1,6 +1,6 @@
 # PENCATAT METER AIR
 
-Aplikasi PHP 8.2+, MySQL/MariaDB untuk master meter, pencatatan pemakaian bulanan, estimasi meter rusak, rekap tagihan semester, pembayaran, laporan cetak/PDF, dan PWA.
+Aplikasi PHP 8.2+, MySQL/MariaDB untuk master meter, pencatatan pemakaian bulanan, rekap tagihan semester, pembayaran, laporan cetak/PDF, dan PWA.
 
 ## Instalasi Laragon/XAMPP
 
@@ -25,8 +25,8 @@ Akun administrator dibuat saat instalasi; tidak ada kredensial default yang dita
 - Satu meter hanya satu catatan per tahun dan bulan. Index unik dan transaksi database mencegah bentrok.
 - Kode meter dibuat otomatis: `WM` untuk Watermeter atau `FM` untuk Flowmeter, diikuti ukuran dua digit dan nomor urut per jenis/ukuran (contoh `WM08-01`, `FM06-01`). Ukuran 1/2 inci memakai kode ukuran `05`. Menu **Master Meter Air** menyediakan Tambah, Edit, dan Hapus berbasis modal SweetAlert2 untuk administrator; meter yang memiliki riwayat pencatatan, perbaikan, penggantian, atau tagihan tidak dapat dihapus permanen (gunakan status **nonaktif**). Perubahan tercatat di `activity_logs` (`meter.create`, `meter.update`, `meter.delete`).
 - Menu **Pencatatan Bulanan** menyediakan Tambah, Edit, dan Hapus pencatatan berbasis modal SweetAlert2 beserta tabel daftar pencatatan. Pencatatan baru memeriksa kunci finalisasi semester dan keunikan periode per meter; saat offline, pencatatan baru disimpan ke antrean IndexedDB untuk disinkronkan kembali. Edit dan Hapus menghitung ulang pencatatan berikutnya (`recalculateFutureReadings`), dan Hapus hanya untuk administrator.
-- Menu **Riwayat Pencatatan** menyediakan Edit dan Hapus berbasis modal SweetAlert2. Koreksi dan penghapusan memeriksa kunci finalisasi semester, menghitung ulang pencatatan berikutnya pada meter yang sama (`recalculateFutureReadings`), dan tercatat di `activity_logs` (`reading.correct`, `reading.delete`). Penghapusan hanya dapat dilakukan administrator.
-- Kondisi rusak merata-ratakan sampai tiga pemakaian normal paling baru sebelum bulan tersebut, mengabaikan estimasi dan tidak memajukan angka aktual.
+- Kondisi `rusak` mencatat pemakaian 0 tanpa estimasi dan tidak mengubah angka aktual; keterangan wajib diisi.
+- Sebelum finalisasi tagihan, menu **Koreksi Perhitungan** merangkum pemakaian Watermeter per bulan dan ukuran, lalu menyediakan satu angka koreksi bulanan untuk seluruh Watermeter dengan ukuran sama jika ada catatan rusak. Angka itu menggantikan total kelompok ukuran pada bulan tersebut dan ikut dihitung ke tagihan semester; koreksi tersimpan terpisah dari angka pembacaan dan terkunci setelah finalisasi.
 - Semester 1 terdiri dari Desember tahun sebelumnya–Mei; semester 2 Juni–November.
 - Tagihan dihitung `total m³ × 80% × tarif TDA × 15%`. Tarif TDA dibekukan di setiap pembacaan; finalisasi menyimpan snapshot tagihan gabungan semester.
 - Tarif TDA diatur melalui menu **Pengaturan Tarif**, bukan pada Master Meter Air. Setiap tarif menyimpan **Dasar Peraturan** (`tariff_settings.regulation_basis`, misalnya nomor Perda/Perkada/SK) sebagai acuan penetapan tarif. Administrator dapat **menambah, mengedit, dan menghapus** tarif lewat modal SweetAlert2; setiap perubahan tercatat di `activity_logs` (`tariff.create`, `tariff.update`, `tariff.delete`).
@@ -49,10 +49,10 @@ Menu **Import Pencatatan** menerima file CSV (pemisah koma atau titik koma, ukur
 | `tanggal_pencatatan` | Ya | Tanggal pembacaan, format `YYYY-MM-DD`. |
 | `kondisi` | Ya | `normal`, `rusak`, atau `tidak_ada`. |
 | `angka_meter` | Ya untuk `normal` | Angka meter sekarang; diabaikan untuk `rusak` dan `tidak_ada`. |
-| `keterangan` | Ya untuk `tidak_ada` | Alasan tidak ada pemakaian; opsional untuk kondisi lain. |
+| `keterangan` | Ya untuk `rusak` dan `tidak_ada` | Alasan kondisi rusak atau tidak ada pemakaian; opsional untuk normal. |
 | `client_uuid` | Tidak | UUID unik opsional untuk mencegah duplikasi. |
 
-Contoh file format tersedia di `database/template_pencatatan.csv` dan dapat diunduh dari menu Import. Hapus baris contoh sebelum mengunggah data asli. Baris diproses berurutan per meter dan periode sehingga estimasi `rusak` dapat memakai hasil normal pada file yang sama. Import bersifat atomik: jika ada satu baris galat, seluruh file dibatalkan dan daftar kesalahan ditampilkan.
+Contoh file format tersedia di `database/template_pencatatan.csv` dan dapat diunduh dari menu Import. Hapus baris contoh sebelum mengunggah data asli. Baris diproses berurutan per meter dan periode. Import bersifat atomik: jika ada satu baris galat, seluruh file dibatalkan dan daftar kesalahan ditampilkan.
 
 ## Modul yang tersedia
 
@@ -67,7 +67,7 @@ Setelah membuat admin dan mengimpor data demo:
 1. Login, logout, dan login kembali. Coba kredensial salah.
 2. Tambah/edit meter, lalu pastikan meter yang sudah punya riwayat tidak dapat dihapus melalui aksi hapus (gunakan status nonaktif).
 3. Catat meter normal untuk periode berikutnya dan pastikan pemakaian sama dengan selisih angka.
-4. Catat bulan rusak setelah ada catatan normal; cek rata-rata dan penanda estimasi. Periode tanpa data normal harus ditolak.
+4. Catat meter dengan kondisi rusak dan pastikan pemakaian 0 tanpa estimasi serta angka aktual tidak berubah.
 5. Buka rekap semester 1 2026: demo harus berjumlah 100 m³ dan Rp46.800. Finalisasi lalu cek status final.
 6. Catat pembayaran parsial dan pelunasan dengan nomor bukti.
 7. Uji laporan print/PDF setelah Dompdf diinstal.
